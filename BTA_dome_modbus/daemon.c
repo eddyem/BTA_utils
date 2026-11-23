@@ -70,7 +70,6 @@ int start_daemon(){
     DBG("cert: %s, key: %s\n", G.cert, G.key);
 #ifdef CLIENT
     //DBG("server: %s", G.serverhost);
-    if(!G.serverhost) ERRX("Point server name");
     if(G.terminal){
         isrunning = TRUE;
         return open_socket();

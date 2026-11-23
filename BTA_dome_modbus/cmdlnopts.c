@@ -16,10 +16,13 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <arpa/inet.h>
 #include <assert.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 #include <usefull_macros.h>
 
 #include "cmdlnopts.h"
@@ -47,9 +50,12 @@ glob_pars G = {
     .key = DEFKEY,
     .ca = DEFCA,
     .acc_timeout = 1.,
+    .backupspeed = 9600,
+    .backupfmt = "8N1",
 #ifdef CLIENT
     .T_sync_lost = 5.,
     .speedchk_interval = 10.,
+    .reconn_timeout = 10.,
 #endif
 #ifdef SERVER
     .io_ID = -1, // no IO board
@@ -62,32 +68,36 @@ glob_pars G = {
  *  name        has_arg     flag    val     type        argptr              help
 */
 static sl_option_t cmdlnopts[] = {
-// common options
-    {"help",    NO_ARGS,    NULL,   'h',    arg_int,    APTR(&help),        _("show this help")},
-    {"logfile", NEED_ARG,   NULL,   'l',    arg_string, APTR(&G.logfile),   _("file to save logs")},
-    {"pidfile", NEED_ARG,   NULL,   'P',    arg_string, APTR(&G.pidfile),   _("pidfile (default: " DEFAULT_PIDFILE ")")},
-    {"certificate",NEED_ARG,NULL,   'c',    arg_string, APTR(&G.cert),      _("path to SSL sertificate (default: " DEFCERT ")")},
-    {"key",     NEED_ARG,   NULL,   'k',    arg_string, APTR(&G.key),       _("path to SSL key (default: " DEFKEY ")")},
-    {"port",    NEED_ARG,   NULL,   'p',    arg_string, APTR(&G.port),      _("port to open (default: " DEFAULT_PORT ")")},
-    {"verbose", OPT_ARG,    NULL,   'v',    arg_int,    APTR(&G.verbose),   _("increase log verbose level (default: WARN; -v - MSG, -v2 - DBG, -v3 - ANY)")},
-    {"ca",      NEED_ARG,   NULL,   'a',    arg_string, APTR(&G.ca),        _("path to SSL ca - base cert (default:" DEFCA ")")},
-    {"timeout", NEED_ARG,   NULL,   't',    arg_double, APTR(&G.acc_timeout),_("network timeout, s (default: 1)")},
-    {"conffile",NEED_ARG,   NULL,   'C',    arg_string, APTR(&conffile),    _("configuration file (config have advantage over cmdline)")},
+    // common options
+    {"help",        NO_ARGS,    NULL,   'h',    arg_int,    APTR(&help),            _("show this help")},
+    {"logfile",     NEED_ARG,   NULL,   'l',    arg_string, APTR(&G.logfile),       _("file to save logs")},
+    {"pidfile",     NEED_ARG,   NULL,   'P',    arg_string, APTR(&G.pidfile),       _("pidfile (default: " DEFAULT_PIDFILE ")")},
+    {"certificate", NEED_ARG,   NULL,   'c',    arg_string, APTR(&G.cert),          _("path to SSL certificate (default: " DEFCERT ")")},
+    {"key",         NEED_ARG,   NULL,   'k',    arg_string, APTR(&G.key),           _("path to SSL key (default: " DEFKEY ")")},
+    {"port",        NEED_ARG,   NULL,   'p',    arg_string, APTR(&G.port),          _("port to open (default: " DEFAULT_PORT ")")},
+    {"verbose",     OPT_ARG,    NULL,   'v',    arg_int,    APTR(&G.verbose),       _("increase log verbose level")},
+    {"ca",          NEED_ARG,   NULL,   'a',    arg_string, APTR(&G.ca),            _("path to SSL ca - base cert (default:" DEFCA ")")},
+    {"timeout",     NEED_ARG,   NULL,   't',    arg_double, APTR(&G.acc_timeout),   _("network timeout, s (default: 1)")},
+    {"conffile",    NEED_ARG,   NULL,   'C',    arg_string, APTR(&conffile),        _("configuration file")},
+    {"backupdev",   NEED_ARG,   NULL,   'b',    arg_string, APTR(&G.backupdev),     _("backup RS-485 device path (e.g. /dev/ttyS1)")},
+    {"backupspeed", NEED_ARG,   NULL,   'B',    arg_int,    APTR(&G.backupspeed),   _("backup RS-485 speed (default: 9600)")},
+    {"backupfmt",   NEED_ARG,   NULL,   'F',    arg_string, APTR(&G.backupfmt),     _("backup RS-485 format (e.g. 8E2, default: 8N1)")},
 #ifdef SERVER
-    {"emulation",NO_ARGS,   NULL,   'e',    arg_int,    APTR(&G.emulmode),  _("run server in emulation mode")},
-    {"serialdev",NEED_ARG,  NULL,   'd',    arg_string, APTR(&G.serialpath),_("path to RS-485 device")},
-    {"serialspeed",NEED_ARG,NULL,   's',    arg_int,    APTR(&G.serialspeed),_("speed of serial device")},
-    {"mldir",   NEED_ARG,   NULL,   'D',    arg_string, APTR(&G.motlogdir), _("directory to store motor logs (default: /tmp)")},
-    {"ioid",    NEED_ARG,   NULL,   'i',    arg_int,    APTR(&G.io_ID),     _("I/O board modbus ID")},
+    {"emulation",   NO_ARGS,    NULL,   'e',    arg_int,    APTR(&G.emulmode),      _("run server in emulation mode")},
+    {"serialdev",   NEED_ARG,   NULL,   'd',    arg_string, APTR(&G.serialpath),    _("path to Modbus RS-485 device")},
+    {"serialspeed", NEED_ARG,   NULL,   's',    arg_int,    APTR(&G.serialspeed),   _("speed of Modbus serial device")},
+    {"mldir",       NEED_ARG,   NULL,   'D',    arg_string, APTR(&G.motlogdir),     _("directory to store motor logs (default: /tmp)")},
+    {"ioid",        NEED_ARG,   NULL,   'i',    arg_int,    APTR(&G.io_ID),         _("I/O board modbus ID")},
 #endif
 #ifdef CLIENT
-    {"mottmout",NEED_ARG,   NULL,   'M',    arg_double, APTR(&G.speedchk_interval), _("interval of motor's speed checking, s (default: 10)")},
-    {"server",  NEED_ARG,   NULL,   's',    arg_string, APTR(&G.serverhost), _("server node, IP:port")},
-    {"lostsync",NEED_ARG,   NULL,   'L',    arg_double, APTR(&G.T_sync_lost),_("\"lost synchronization\" timeout, s (default: 5)")},
-    {"emulation",NO_ARGS,   NULL,   'e',    arg_int,    APTR(&G.emulmode),  _("run client even in emulation mode")},
-    {"terminal",NO_ARGS,    NULL,   'T',    arg_int,    APTR(&G.terminal),  _("run client in terminal mode")},
+    {"mottmout",    NEED_ARG,   NULL,   'M',    arg_double, APTR(&G.speedchk_interval), _("interval of motor's speed checking, s (default: 10)")},
+    {"server",      NEED_ARG,   NULL,   's',    arg_string, APTR(&G.serverhost),    _("server node, IP:port")},
+    {"lostsync",    NEED_ARG,   NULL,   'L',    arg_double, APTR(&G.T_sync_lost),   _("\"lost synchronization\" timeout, s (default: 5)")},
+    {"emulation",   NO_ARGS,    NULL,   'e',    arg_int,    APTR(&G.emulmode),      _("run client even in emulation mode")},
+    {"terminal",    NO_ARGS,    NULL,   'T',    arg_int,    APTR(&G.terminal),      _("run client in terminal mode")},
+    {"reconn",      NEED_ARG,   NULL,   'R',    arg_double, APTR(&G.reconn_timeout),_("socket reconnect timeout, s (default: 10)")},
 #endif
-   end_option
+    end_option
 };
 
 /**
@@ -99,15 +109,14 @@ static sl_option_t cmdlnopts[] = {
 void parse_args(int argc, char **argv){
     int i;
     char helpstring[1024];
-    snprintf(helpstring, 1023, "Usage: %%s [args]\n\n\tWhere args are:\n");
+    snprintf(helpstring, 1023, _("Usage: %%s [args]\n\n\tWhere args are:\n"));
     // format of help: "Usage: progname [args]\n"
     sl_helpstring(helpstring);
     // parse arguments
     sl_parseargs(&argc, &argv, cmdlnopts);
     if(help) sl_showhelp(-1, cmdlnopts);
-    DBG("Verbose = %d", G.verbose);
     if(argc > 0){
-        red("Ignored options:\n");
+        red(_("Ignored options:\n"));
         for (i = 0; i < argc; i++)
             printf("\t%s\n", argv[i]);
     }
@@ -117,6 +126,51 @@ void parse_args(int argc, char **argv){
             exit(1);
         }
     }
-    DBG("Verbose = %d", G.verbose);
+    // convert paths to certificates into absolute form
+    char *rp = NULL;
+    if(G.cert && (rp = realpath(G.cert, NULL))) G.cert = rp; // ralpath(, NULL) calls `malloc`
+    if(G.key  && (rp = realpath(G.key,  NULL))) G.key  = rp;
+    if(G.ca   && (rp = realpath(G.ca,   NULL))) G.ca   = rp;
+    if(G.backupdev){
+        if(access(G.backupdev, R_OK | W_OK)){
+            ERR(_("Cannot access backup RS-485 device '%s'"), G.backupdev);
+        }
+        if(G.backupspeed <= 0){
+            ERRX(_("Invalid backup RS-485 speed: %d"), G.backupspeed);
+        }
+        sl_tty_t *tmp_tty = sl_tty_new(G.backupdev, G.backupspeed, 64);
+        if(!tmp_tty){
+            ERRX(_("Failed to allocate TTY descriptor for '%s'"), G.backupdev);
+        }
+        if(!sl_tty_setformat(tmp_tty, G.backupfmt)){
+            sl_tty_close(&tmp_tty);
+            ERRX(_("Invalid backup RS-485 format: '%s' (expected e.g. 8E2 or 8N1)"), G.backupfmt);
+        }
+        sl_tty_close(&tmp_tty);
+    }
+#ifdef CLIENT
+    if(!G.serverhost && !G.backupdev){
+        ERRX(_("Specify at least server IP (-s) or backup RS-485 device (-b)"));
+    }
+    if(G.serverhost){
+        struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
+        struct addrinfo *res = NULL;
+        if(getaddrinfo(G.serverhost, NULL, &hints, &res) != 0 || !res){
+            ERRX(_("Cannot resolve server address: '%s'"), G.serverhost);
+        }
+        char ipstr[INET_ADDRSTRLEN];
+        struct sockaddr_in *ipv4 = (struct sockaddr_in *)res->ai_addr;
+        if(!inet_ntop(AF_INET, &(ipv4->sin_addr), ipstr, sizeof(ipstr))){
+            freeaddrinfo(res);
+            ERRX(_("Invalid IPv4 address for '%s'"), G.serverhost);
+        }
+        freeaddrinfo(res);
+        // Replace hostname (e.g. "localhost") with resolved numeric IPv4 (e.g. "127.0.0.1")
+        G.serverhost = strdup(ipstr);
+    }
+    if(G.reconn_timeout < 1e-3){
+        ERRX(_("Reconnect timeout (-R) must be at least 1ms"));
+    }
+#endif
 }
 

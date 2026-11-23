@@ -1,0 +1,11 @@
+#!/bin/bash
+
+nft add table inet dome_test
+nft 'add chain inet dome_test input { type filter hook input priority -100; policy accept; }'
+nft add rule inet dome_test input tcp dport 4444 drop
+nft add rule inet dome_test input tcp sport 4444 drop
+
+echo "Press any key to restore"
+read dumb
+
+nft delete table inet dome_test

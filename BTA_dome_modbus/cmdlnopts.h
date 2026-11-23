@@ -43,6 +43,9 @@ typedef struct{
     char *port;             // port number
     int verbose;            // logfile verbose level
     char *ca;               // ca
+    char *backupdev;        // backup RS-485 device path (e.g. /dev/ttyS1)
+    int backupspeed;        // backup RS-485 baudrate (e.g. 9600)
+    char *backupfmt;        // backup RS-485 format (e.g. 8E2)
 #ifdef SERVER
     int serialspeed;        // speed of serial device
     char *serialpath;       // path to RS-485 device
@@ -54,6 +57,7 @@ typedef struct{
     double speedchk_interval;// interval of motors' speed checking (resend command if don't reach yet)
     char *serverhost;       // server IP address
     double T_sync_lost;     // "lost synchronization" timeout, s
+    double reconn_timeout;  // socket reconnect interval, s
 #endif
 } glob_pars;
 

@@ -24,11 +24,10 @@
 #include "bta_shdata.h"
 #include "client.h"
 #include "cmdlnopts.h"
-#include "daemon.h" // isrunning
+#include "daemon.h"
 #include "handlers_list.h"
-#include "motors.h" // motors amount, motor_state_t
+#include "motors.h"
 #include "sslsock.h"
-
 
 #define NEW_HANDLER(name, unused)  \
 static const char* _U_ cmd_ ## name = STR(name);
@@ -55,45 +54,87 @@ typedef struct{
     arg_type_t type;
 } value_t;
 
-// common state - by last motor polled
+typedef struct{
+    SSL *ssl;
+    sl_tty_t *tty;
+    sl_ringbuffer_t *tty_rb;
+} conn_state_t;
+
 static motor_state_t CommonState = {0};
-// state of each motor
 static motor_state_t MotorState[MOTORS_AMOUNT] = {0};
-// new speed setter
 static double set_speed = 0.;
 
-static int SSL_nbread(SSL *ssl, char *buf, int bufsz){
-    struct pollfd fds = {0};
-    int fd = SSL_get_fd(ssl);
-    fds.fd = fd;
-    fds.events = POLLIN;
-    if(poll(&fds, 1, 1) < 0){ // wait no more than 1ms
+static void drop_ssl(conn_state_t *conn){
+    if(!conn || !conn->ssl) return;
+    int fd = SSL_get_fd(conn->ssl);
+    SSL_shutdown(conn->ssl);
+    SSL_free(conn->ssl);
+    if(fd >= 0) close(fd);
+    conn->ssl = NULL;
+    ERR_clear_error();
+    if(conn->tty) LOGWARN("SSL connection lost, switching to backup RS-485 channel");
+    else LOGERR("SSL connection lost and no backup RS-485 configured");
+}
+
+static int SSL_nbread(conn_state_t *conn, char *buf, int bufsz){
+    if(!conn->ssl) return -1;
+    struct pollfd fds = { .fd = SSL_get_fd(conn->ssl), .events = POLLIN };
+    if(poll(&fds, 1, 1) < 0){
         LOGWARN("SSL_nbread(): poll() failed");
-        WARNX("poll()");
         return 0;
     }
-    if(fds.revents & POLLHUP) return -1; // closed
+    if(fds.revents & (POLLHUP | POLLERR | POLLNVAL)) return -1;
     if(fds.revents & POLLIN){
-        //        DBG("Got info in fd #%d", fd);
-        int l = read_string(ssl, buf, bufsz);
-        //        DBG("read %d bytes", l);
-        return l;
+        return read_string(conn->ssl, buf, bufsz);
     }
     return 0;
 }
 
+static int TTY_nbread(conn_state_t *conn, char *buf, int bufsz){
+    if(!conn->tty || !conn->tty_rb) return -1;
+    int n = sl_tty_read(conn->tty);
+    if(n > 0){
+        if(sl_RB_freesize(conn->tty_rb) < (size_t)n) sl_RB_clearbuf(conn->tty_rb);
+        sl_RB_write(conn->tty_rb, (uint8_t*)conn->tty->buf, n);
+    }
+    ssize_t l = sl_RB_readline(conn->tty_rb, buf, bufsz);
+    return (l > 0) ? (int)l : 0;
+}
 
-/**
- * @brief send_motor_command - send motor command and parse answer
- * @param ssl - ssl
- * @param cmd - command to send
- * @param setter - command setter (or NULL for getter)
- * @param getter - pointer do value changed by getter (or NULL for setter)
- * @return server's answer (or OK for successfull getters)
- */
-static sl_sock_hresult_e send_motor_command(SSL *ssl, const char *cmd, value_t *setter, value_t *getter){
-    char buf[IOBUF_LEN];
-    if(!ssl || !cmd) return RESULT_FAIL;
+static int transport_write(conn_state_t *conn, char *buf){
+    if(conn->ssl){
+        if(write_string(conn->ssl, buf)) return TRUE;
+        drop_ssl(conn);
+        // Fall through to backup TTY immediately if available
+    }
+    if(conn->tty){
+        // Flush stale bytes before sending new request on half-duplex RS-485
+        while(sl_tty_read(conn->tty) > 0);
+        sl_RB_clearbuf(conn->tty_rb);
+        size_t len = strlen(buf);
+        return (sl_tty_write(conn->tty->comfd, buf, len) == 0);
+    }
+    return FALSE;
+}
+
+static int transport_nbread(conn_state_t *conn, char *buf, int bufsz){
+    if(conn->ssl){
+        int l = SSL_nbread(conn, buf, bufsz);
+        if(l < 0){
+            drop_ssl(conn);
+            return -1;
+        }
+        return l;
+    }
+    if(conn->tty){
+        return TTY_nbread(conn, buf, bufsz);
+    }
+    return -1;
+}
+
+static sl_sock_hresult_e send_motor_command(conn_state_t *conn, const char *cmd, value_t *setter, value_t *getter){
+    char buf[IOBUF_LEN], ibuf[IOBUF_LEN]; // command and input buffers
+    if(!conn || (!conn->ssl && !conn->tty) || !cmd) return RESULT_FAIL;
     int l;
     if(setter){
         if(setter->type == ARG_TYPE_INT){
@@ -102,73 +143,66 @@ static sl_sock_hresult_e send_motor_command(SSL *ssl, const char *cmd, value_t *
             l = snprintf(buf, IOBUF_LEN-1, "%s=%g\n", cmd, setter->d);
         }
     }else l = snprintf(buf, IOBUF_LEN-1, "%s\n", cmd);
-    if(l < 0 || l >= IOBUF_LEN) return RESULT_FAIL; // snprintf error or overflow
+    if(l < 0 || l >= IOBUF_LEN) return RESULT_FAIL;
     buf[l] = 0;
-    //DBG("Send to server: %s", buf);
-    if(!write_string(ssl, buf)) return RESULT_FAIL;
+    int retried_tty = FALSE;
+retry_cmd:
+    if(!transport_write(conn, buf)) return RESULT_FAIL;
+
     double t0 = sl_dtime();
-    while(sl_dtime() - t0 < G.acc_timeout){
-        l = SSL_nbread(ssl, buf, IOBUF_LEN-1);
+    // increase timeout when working over RS-485
+    double timeout = conn->ssl ? G.acc_timeout : (G.acc_timeout * 2.5);
+    while(sl_dtime() - t0 < timeout){
+        l = transport_nbread(conn, ibuf, IOBUF_LEN-1);
         if(l == 0) continue;
         else if(l < 0){
-            LOGWARN("Server disconnected or other error");
-            ERRX("Disconnected");
+            if(!retried_tty && conn->tty){ // can't read answer by main socket -> try backup channel
+                retried_tty = TRUE;
+                goto retry_cmd;
+            }
+            return RESULT_FAIL;
         }
-        buf[l] = 0;
-        //DBG("Received %d bytes: \"%s\"", l, buf);
-        // parser
+        ibuf[l] = 0;
         char key[SL_KEY_LEN] = {0}, val[SL_VAL_LEN] = {0};
-        int got = sl_get_keyval(buf, key, val);
-        //DBG("got=%d, key=%s, val=%s", got, key, val);
-        if(got == 0){
-            //DBG("Empty answer");
-            continue;
-        }
-        if((setter && got == 2) || (getter && got == 1)){ // wrong answer
-            DBG("wrong answer");
-            continue;
-        }
-        if(!getter){ // check errcode in answer
-            if(got == 2){
-                DBG("Getter answer when setter called");
-                continue;
-            }
+        int got = sl_get_keyval(ibuf, key, val);
+        if(got == 0) continue;
+        if((setter && got == 2) || (getter && got == 1)) continue;
+        if(!getter){
+            if(got == 2) continue;
             for(int i = 0; i < RESULT_SILENCE; ++i){
-                //DBG("compare '%s' and '%s'", key, Ecodes[i]);
-                if(0 == strcmp(key, Ecodes[i])){
-                    //DBG("Found errcode for '%s': %d", key, i);
-                    return i; // found
-                }
+                if(0 == strcmp(key, Ecodes[i])) return i;
             }
-        }else{ // check "cmd = val"
+        }else{
             if(got == 1) continue;
             if(strcmp(cmd, key)) continue;
-            //if(getter){
-                if(getter->type == ARG_TYPE_INT){
-                    long long ll;
-                    if(!sl_str2ll(&ll, val)) continue;
-                    getter->i = (int64_t) ll;
-                }else{
-                    double d;
-                    if(!sl_str2d(&d, val)) continue;
-                    getter->d = d;
-                }
-            //}
-            //DBG("Getter OK");
+            if(getter->type == ARG_TYPE_INT){
+                long long ll;
+                if(!sl_str2ll(&ll, val)) continue;
+                getter->i = (int64_t) ll;
+            }else{
+                double d;
+                if(!sl_str2d(&d, val)) continue;
+                getter->d = d;
+            }
             return RESULT_OK;
         }
     }
-    DBG("FAILED");
+    // If timed out on SSL (e.g. blackholed by firewall), drop SSL immediately and retry via RS-485
+    if(conn->ssl){
+        drop_ssl(conn);
+        if(!retried_tty && conn->tty){
+            retried_tty = TRUE;
+            goto retry_cmd;
+        }
+    }
+    DBG("Command '%s' timeout/failed", cmd);
     return RESULT_FAIL;
 }
 
-// emergency stop motors
-static void stop_all(SSL *ssl){
+static void stop_all(conn_state_t *conn){
     int ntries = 0;
-    //value_t speed = {.type = ARG_TYPE_DOUBLE, .d = 0.};
     while(ntries < 5){
-        //if(RESULT_OK == send_motor_command(ssl, cmd_speed, &speed, NULL)) break;
-        if(RESULT_OK == send_motor_command(ssl, cmd_stop, NULL, NULL)) break;
+        if(RESULT_OK == send_motor_command(conn, cmd_stop, NULL, NULL)) break;
         ++ntries;
         usleep(100000);
     }
@@ -181,38 +215,31 @@ static void stop_all(SSL *ssl){
     }
 }
 
-static int chkm(SSL *ssl, int motno){
+static int chkm(conn_state_t *conn, int motno){
     value_t Ival = {.type = ARG_TYPE_INT, .i = motno};
     value_t Dval = {.type = ARG_TYPE_DOUBLE};
-    if(RESULT_OK != send_motor_command(ssl, cmd_motnum, &Ival, NULL)) return -1;
-    if(RESULT_OK != send_motor_command(ssl, cmd_motstatus, NULL, &Ival)) return -1;
+    if(RESULT_OK != send_motor_command(conn, cmd_motnum, &Ival, NULL)) return -1;
+    if(RESULT_OK != send_motor_command(conn, cmd_motstatus, NULL, &Ival)) return -1;
     MotorState[motno].status = (int) Ival.i;
-    if(RESULT_OK != send_motor_command(ssl, cmd_motspeed, NULL, &Dval)) return 0;
+    if(RESULT_OK != send_motor_command(conn, cmd_motspeed, NULL, &Dval)) return 0;
     MotorState[motno].speed = Dval.d;
-    if(RESULT_OK != send_motor_command(ssl, cmd_motcurrent, NULL, &Dval)) return 0;
+    if(RESULT_OK != send_motor_command(conn, cmd_motcurrent, NULL, &Dval)) return 0;
     MotorState[motno].current = Dval.d;
     return 1;
 }
 
-/**
- * @brief check_motor - get status etc of motor number `motno`
- * @param ssl - ssl
- * @param motno - motor number (iterates on success)
- * @return FALSE if some step failed
- */
-static int check_motor(SSL *ssl, int motno){
+static int check_motor(conn_state_t *conn, int motno){
     char msg[128];
-    if(!ssl || motno < 0 || motno >= MOTORS_AMOUNT) return FALSE;
-    int ret = chkm(ssl, motno);
+    if(!conn || motno < 0 || motno >= MOTORS_AMOUNT) return FALSE;
+    int ret = chkm(conn, motno);
     if(ret < 0){
         ret = FALSE;
-        MotorState[motno].status = MOT_ERROR; // no answer -> error
+        MotorState[motno].status = MOT_ERROR;
     }
-    // now set common state as mean of all
     if(motno != MOTORS_AMOUNT - 1) return ret;
-    int status = 0, N = 0; // mean status is largest
+    int status = 0, N = 0;
     double speed = 0., current = 0.;
-    static int warnsent[MOTORS_AMOUNT] = {0}; // flag that error warning for this motor was sent
+    static int warnsent[MOTORS_AMOUNT] = {0};
     for(int i = 0; i < MOTORS_AMOUNT; ++i){
         int s = MotorState[i].status;
         if(s == MOT_OFF) continue;
@@ -236,7 +263,6 @@ static int check_motor(SSL *ssl, int motno){
         speed /= (double)N;
         current /= (double)N;
     }
-    DBG("found %d working motors, mean speed=%g, mean current=%g", N, speed, current);
     if(status == MOT_OFF && CommonState.status != MOT_OFF){
         *msg = MesgFault;
         sprintf(msg+1, "Dome: All motors are Off!\n");
@@ -252,55 +278,33 @@ static int check_motor(SSL *ssl, int motno){
     return ret;
 }
 
-// check for speed change and send given command to server
-static void chk_dome_speed(SSL *ssl){
+static void chk_dome_speed(conn_state_t *conn){
     static int old_state = D_Off;
     static double tlast = 0.;
     int new_state = Dome_Speed;
-    if(D_Locked /*|| !PEP_K_On*/){
-        if(old_state != D_Off) new_state = D_Off; // stop dome in locked state
+    if(D_Locked){
+        if(old_state != D_Off) new_state = D_Off;
         else return;
     }
     if(new_state == old_state){
         if(sl_dtime() - tlast < G.speedchk_interval) return;
-        DBG("Time - tlast = %g", sl_dtime() - tlast);
         tlast = sl_dtime();
-        if(fabs(CommonState.speed - set_speed) < SPEED_TOLERANCE){
-            return;
-        }
-        DBG("Speed set command still not sent");
+        if(fabs(CommonState.speed - set_speed) < SPEED_TOLERANCE) return;
     }
-    DBG("state changed from %d to %d", old_state, new_state);
     double new_speed = 0.;
     switch(new_state){
-    case D_Lplus:
-        new_speed = LSpeed;
-        break;
-    case D_Lminus:
-        new_speed = -LSpeed;
-        break;
-    case D_Mplus:
-        new_speed = MSpeed;
-        break;
-    case D_Mminus:
-        new_speed = -MSpeed;
-        break;
-    case D_Hplus:
-        new_speed = HSpeed;
-        break;
-    case D_Hminus:
-        new_speed = -HSpeed;
-        break;
-    default: // stop
-        break;
+    case D_Lplus:  new_speed = LSpeed; break;
+    case D_Lminus: new_speed = -LSpeed; break;
+    case D_Mplus:  new_speed = MSpeed; break;
+    case D_Mminus: new_speed = -MSpeed; break;
+    case D_Hplus:  new_speed = HSpeed; break;
+    case D_Hminus: new_speed = -HSpeed; break;
+    default: break;
     }
     value_t Dval = {.type = ARG_TYPE_DOUBLE, .d = new_speed};
-    if(RESULT_OK == send_motor_command(ssl, cmd_speed, &Dval, NULL)){
-        DBG("New speed %g sent", new_speed);
-        // check that server receives right new speed
-        if(RESULT_OK == send_motor_command(ssl, cmd_speed, NULL, &Dval) && fabs(Dval.d - new_speed) <= SPEED_TOLERANCE){
-            DBG("Got answer with speed set: %g", Dval.d);
-            old_state = new_state; // all OK, command in work
+    if(RESULT_OK == send_motor_command(conn, cmd_speed, &Dval, NULL)){
+        if(RESULT_OK == send_motor_command(conn, cmd_speed, NULL, &Dval) && fabs(Dval.d - new_speed) <= SPEED_TOLERANCE){
+            old_state = new_state;
             set_speed = new_speed;
             speedSEWD = new_speed;
             tlast = sl_dtime();
@@ -308,50 +312,33 @@ static void chk_dome_speed(SSL *ssl){
     }else WARNX("error sending motor command");
 }
 
-// SHM parser; return FALSE if SHM is in erroreous state
-static int process_system(SSL *ssl){
-    static int curMotNo = -1; // current motor number (we'll scan all 10 motors by one)
-    if(curMotNo == -1){ // pass first run, wait for M_time initialized
+static int process_system(conn_state_t *conn){
+    static int curMotNo = -1;
+    if(curMotNo == -1){
         curMotNo = 0;
         return TRUE;
     }
     double curtime = sl_dtime();
-    // check time sync
     static int brokenshmctr = 0;
-    if(curtime - M_time > G.T_sync_lost || !check_shm_block(&sdat)){ // broken SHM
-        if(brokenshmctr == 0){
-            LOGERR("Stalled or broken SHM block");
-        }
+    if(curtime - M_time > G.T_sync_lost || !check_shm_block(&sdat)){
+        if(brokenshmctr == 0) LOGERR("Stalled or broken SHM block");
         WARNX("Stalled or broken SHM block; (M_time - curtime) = %g", M_time - curtime);
         if(++brokenshmctr < 10) return TRUE;
         return FALSE;
     }else brokenshmctr = 0;
-#if 0
-    // set/reset PEP_K_On by information from server!
-    value_t Ival = {.type = ARG_TYPE_INT, .i = 0};
-    if(RESULT_OK != send_motor_command(ssl, cmd_forbidden, NULL, &Ival)) return FALSE;
-#ifdef EBUG
-    //if(PEP_K_On != Ival.i) DBG("Set PEP_K_On to %d", !Ival.i);
-#endif
-    /*
-    if(Ival.i) PEP_K_On = 0;
-    else PEP_K_On = 1;
-    */
-#endif
+
     static int modelused = FALSE;
     if(!G.emulmode){
-        if(UseModel == FullModel){ // model
+        if(UseModel == FullModel){
             if(!modelused){
                 LOGWARN("Server is in model mode");
                 modelused = TRUE;
-                stop_all(ssl);
+                stop_all(conn);
             }
             return TRUE;
         }else modelused = FALSE;
         static int serverisdead = FALSE;
-        // !!! carefully: when running not by root, kill can return -1 wiwth EPERM !!!
-        // (in this case this is normal: only root can run client)
-        if(ServPID <= 0 || kill(ServPID, 0) < 0){ // dead server
+        if(ServPID <= 0 || kill(ServPID, 0) < 0){
             WARNX("Main server is dead");
             if(!serverisdead){
                 LOGERR("Main server is dead");
@@ -361,9 +348,8 @@ static int process_system(SSL *ssl){
             return FALSE;
         }else serverisdead = FALSE;
     }
-    if(check_motor(ssl, curMotNo)){
-        // TODO: check state for errors
-        if(curMotNo == indexSEWD){ // set `struct SEWdata` parameters
+    if(check_motor(conn, curMotNo)){
+        if(curMotNo == indexSEWD){
             motor_state_t *st = &MotorState[curMotNo];
             statusSEWD = st->status;
             vel_SEWD = st->speed;
@@ -371,50 +357,29 @@ static int process_system(SSL *ssl){
         }
     }
     if(++curMotNo >= MOTORS_AMOUNT) curMotNo = 0;
-    chk_dome_speed(ssl);
+    chk_dome_speed(conn);
     return TRUE;
 }
 
-/*
-static char *time_asc(double t){
-    static char buf[128];
-    int h, m;
-    double s;
-    h   = (int)(t/3600.);
-    m = (int)((t - (double)h*3600.)/60.);
-    s = t - (double)h*3600. - (double)m*60.;
-    h %= 24;
-    if(s>59) s=59;
-    snprintf(buf, 127, "%d:%02d:%04.1f", h,m,s);
-    return buf;
-}
-*/
-
-// open SSL connection for client
-static SSL *openConn(SSL_CTX *ctx, int fd){
-    SSL *ssl = SSL_new(ctx);
-    SSL_set_fd(ssl, fd);
-    int c = SSL_connect(ssl);
-    if(c != 1){
-        LOGERR("SSL_connect()");
-        ERRX("SSL_connect() error: %d", SSL_get_error(ssl, c));
-    }
-    int enable = 1;
-    if(ioctl(fd, FIONBIO, (void *)&enable) < 0){
-        LOGERR("Can't make socket nonblocking");
-        ERRX("ioctl()");
-    }
-    return ssl;
-}
-
-// run main client process
-void clientproc(SSL_CTX *ctx, int fd){
+// main client process
+void clientproc(SSL_CTX *ctx){
     FNAME();
     char buf[1024];
-    SSL *ssl = openConn(ctx, fd);
-    if(!ssl) return;
-    sdat.mode |= 0200; // allow W
-    sdat.atflag = 0; // clear SHM_RDONLY
+    conn_state_t conn = {0};
+    ssl_reconn_t reconn = { .fd = -1, .state = RECONN_IDLE };
+
+    conn.tty = open_backup_tty();
+    if(conn.tty) conn.tty_rb = sl_RB_new(IOBUF_LEN * 4);
+
+    // Kick off first non-blocking connection attempt immediately
+    conn.ssl = ssl_reconn_step(ctx, &reconn);
+    if(!conn.ssl && reconn.state == RECONN_IDLE){
+        if(conn.tty) LOGWARN("Initial SSL connect failed, using backup RS-485 channel");
+        else LOGERR("Initial SSL connect failed and no backup RS-485 configured");
+    }
+
+    sdat.mode |= 0200;
+    sdat.atflag = 0;
     if(!get_shm_block(&sdat, ClientSide)){
         LOGERR("Can't get SHM block");
         ERRX("Can't get SHM block");
@@ -422,68 +387,113 @@ void clientproc(SSL_CTX *ctx, int fd){
     get_cmd_queue(&mcmd, ClientSide);
     get_cmd_queue(&ocmd, ClientSide);
     get_cmd_queue(&ucmd, ClientSide);
-    // set amount of working motors
     DomeSEW_N = MOTORS_AMOUNT;
-    DBG("set DomeSEW_N = %d", DomeSEW_N);
+
     while(isrunning){
-        if(!process_system(ssl)){
-            LOGERR("Motors error");
+        // Advance non-blocking SSL reconnection state machine
+        if(!conn.ssl && G.serverhost){
+            conn.ssl = ssl_reconn_step(ctx, &reconn);
+            if(conn.ssl){
+                LOGMSG("SSL connection restored");
+            }
+        }
+
+        if(!process_system(&conn)){
+            LOGERR("System/SHM error");
             WARNX("ERROR!");
             break;
         }
-        // clear receiving buffer (TODO: parse it?)
-        int bytes = SSL_nbread(ssl, buf, sizeof(buf)-1);
+
+        int bytes = transport_nbread(&conn, buf, sizeof(buf)-1);
         if(bytes > 0){
             buf[bytes] = 0;
             LOGDBG("Received: \"%s\"", buf);
-        }else if(bytes < 0){
-            LOGERR("Server disconnected or other error");
-            break;
         }
         usleep(100000);
     }
-    if(ssl) stop_all(ssl);
-    DBG("Exit; isrunning=%d", isrunning);
-    SSL_free(ssl);
+
+    ssl_reconn_reset(&reconn);
+    if(conn.ssl || conn.tty) stop_all(&conn);
+    if(conn.ssl) drop_ssl(&conn);
+    if(conn.tty_rb) sl_RB_delete(&conn.tty_rb);
+    if(conn.tty) sl_tty_close(&conn.tty);
 }
 
-// run in terminal mode
-void terminal(SSL_CTX *ctx, int fd){
+// interactive terminal
+void terminal(SSL_CTX *ctx){
     FNAME();
     char buf[1024], *lptr = NULL;
     size_t N = 0;
-    SSL *ssl = openConn(ctx, fd);
-    if(!ssl) return;
+    conn_state_t conn = {0};
+    ssl_reconn_t reconn = { .fd = -1, .state = RECONN_IDLE };
+    conn.tty = open_backup_tty();
+    if(conn.tty) conn.tty_rb = sl_RB_new(IOBUF_LEN * 4);
+    if(G.serverhost){
+        conn.ssl = ssl_reconn_step(ctx, &reconn);
+    }
+    if(!conn.ssl && reconn.state == RECONN_IDLE && !conn.tty){
+        ERRX("Neither SSL server nor backup TTY is available");
+    }
     int printed = FALSE;
+    double await_reply_since = 0.;
+    char last_cmd[256] = {0};
+
     while(isrunning){
+        if(!conn.ssl && G.serverhost){
+            conn.ssl = ssl_reconn_step(ctx, &reconn);
+            if(conn.ssl){
+                green("\n[SSL connection restored]\n");
+                printed = FALSE;
+            }
+        }
         if(!printed){
-            printf("> ");
+            if(conn.ssl) printf("SSL> ");
+            else if(conn.tty) printf("RS485> ");
+            else printf("(connecting...)> ");
             fflush(stdout);
             printed = TRUE;
         }
         if(sl_canread(0)){
             ssize_t L = getline(&lptr, &N, stdin);
-            if(L < 0) break; // ctrl + D
-            //if(L > (ssize_t)(sizeof(buf)-1)) WARNX("String too long!");
-            //else
+            if(L < 0) break;
             if(L > 0){
-                if(!write_string(ssl, lptr)) break; // error
+                if(!conn.ssl && !conn.tty){
+                    WARNX("Not connected yet");
+                    printed = FALSE;
+                }else{
+                    int was_ssl = (conn.ssl != NULL);
+                    if(!transport_write(&conn, lptr)){
+                        WARNX("Write failed");
+                        printed = FALSE;
+                    }else if(was_ssl && conn.ssl){
+                        // Remember command in case SSL drops silently while awaiting reply
+                        snprintf(last_cmd, sizeof(last_cmd), "%s", lptr);
+                        await_reply_since = sl_dtime();
+                    }
+                }
             }
         }
         int bytes = 0;
-        while((bytes = SSL_nbread(ssl, buf, sizeof(buf)-1))){
-            if(bytes > 0){
-                buf[bytes] = 0;
-                printf("< %s\n", buf);
-            }else{
-                LOGWARN("Server disconnected or other error");
-                ERRX("Disconnected");
-            }
+        while((bytes = transport_nbread(&conn, buf, sizeof(buf)-1)) > 0){
+            buf[bytes] = 0;
+            printf("< %s\n", buf);
+            await_reply_since = 0.; // reply received
             usleep(10000);
             printed = FALSE;
         }
+        // Check if SSL timed out waiting for reply (e.g. blackholed by firewall)
+        if(conn.ssl && await_reply_since > 0. && (sl_dtime() - await_reply_since > G.acc_timeout)){
+            await_reply_since = 0.;
+            drop_ssl(&conn);
+            red("\n[SSL reply timeout -> switching to RS485]\n");
+            if(conn.tty) transport_write(&conn, last_cmd);
+            printed = FALSE;
+        }
+        usleep(10000);
     }
     FREE(lptr);
-    SSL_shutdown(ssl);
-    SSL_free(ssl);
+    ssl_reconn_reset(&reconn);
+    if(conn.ssl) drop_ssl(&conn);
+    if(conn.tty_rb) sl_RB_delete(&conn.tty_rb);
+    if(conn.tty) sl_tty_close(&conn.tty);
 }

@@ -13,7 +13,8 @@ to date, drives the motors according to commands from the higher‑level control
 be used interactively in *terminal mode*.
 
 Both binaries share the same argument parser, daemonization code, and SSL socket layer. The client
-and server are mutually exclusive builds of the same sources (`-DCLIENT` / `-DSERVER`).
+and server are mutually exclusive builds of the same sources (`-DCLIENT` / `-DSERVER`). Also both 
+can use backup link over RS-485 in case the TCP/IP connection is lost.
 
 Key properties:
 
@@ -74,14 +75,14 @@ macro used throughout the code for verbose diagnostic printing.
 ## 4. Architecture
 
 ```
- higher-level control (GUI / SHM)          operator (terminal mode)
-            |                                       |
-       bta_shdata  <--- dome_client ---TLS---> dome_server
-                                                   |
-                                        Modbus RTU (RS-485)
-                                       /                    \
-                             ESQ-770 drives 1..10       I/O board
-                             (motors)                   (relays/inputs/ADC)
+ higher-level control (GUI / SHM)                    operator (terminal mode)
+            |                                                 |
+       bta_shdata  <--- dome_client ---TLS (+RS-485)---> dome_server
+                                                              |
+                                                  Modbus RTU (RS-485)
+                                                 /                    \
+                                       ESQ-770 drives 1..10       I/O board
+                                            (motors)          (relays/inputs/ADC)
 ```
 
 * The **client** reads the shared memory block `sdat` (dome speed command, lock flags, telescope
@@ -112,6 +113,7 @@ so the client certificate can be requested.
 6. Opens the socket:
   * **Server**: `bind()` to `INADDR_ANY:<port>` with `SO_REUSEADDR`, then `listen(BACKLOG)`.
   * **Client**: resolves `--server` via `gethostbyname()` and `connect()`s.
+7. Opens the optional backup link over RS-485.
 
 `read_string(ssl, buf, l)` reads one `\n`‑terminated line:
 
@@ -407,6 +409,10 @@ WARN).
 | `-a`, `--ca` | file | `ca_cert.pem` | CA certificate |
 | `-t`, `--timeout` | double | 1 s | network timeout (accept, command reply) |
 | `-C`, `--conffile` | file | — | configuration file |
+| `-B`, `--backupspeed` | int    | 9600 | backup RS-485 speed       |
+| `-F`, `--backupfmt`   | string | 8N1  | backup RS-485 format      |
+| `-b`, `--backupdev`   | file   | —    | backup RS-485 device path |
+
 
 The certificate and private key files must have absolute path as are opened after daemonisation
 and `chroot('/')`.
@@ -430,6 +436,7 @@ and `chroot('/')`.
 | `-L`, `--lostsync` | double | 5 s | shared‑memory “lost synchronization” timeout |
 | `-e`, `--emulation` | — | off | run even if the SHM reports emulation mode |
 | `-T`, `--terminal` | — | off | interactive terminal mode |
+| `-R`, `--reconn` | double | 10 s | socket reconnect timeout, s |
 
 Note that `-s` has different meanings in the server (`serialspeed`) and client (`server`) builds —
 the option tables are compiled conditionally.

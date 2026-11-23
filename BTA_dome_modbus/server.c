@@ -26,6 +26,18 @@
 #include "motors.h"
 #include "server.h"
 
+typedef int (*send_reply_fn)(void *ctx, const char *str);
+
+static int ssl_reply_cb(void *ctx, const char *str){
+    return write_string((SSL*)ctx, (char*)str);
+}
+
+static int tty_reply_cb(void *ctx, const char *str){
+    sl_tty_t *tty = (sl_tty_t*)ctx;
+    size_t len = strlen(str);
+    return (sl_tty_write(tty->comfd, str, len) == 0);
+}
+
 // handlers: `index` - command index in list, `value` - setter's value or getter's answer
 typedef sl_sock_hresult_e (*handler_t)(int index, char value[SL_VAL_LEN]);
 
@@ -66,43 +78,59 @@ enum{
 // search handler by name
 static int search_handler(const char *);
 
-// return 0 if client disconnected
-static int handle_connection(SSL *ssl){
+// Unified command processor for both SSL and RS-485
+static int process_command_line(const char *line, send_reply_fn send_fn, void *io_ctx){
     char buf[IOBUF_LEN], key[SL_KEY_LEN], val[SL_VAL_LEN];
-    int r = read_string(ssl, buf, IOBUF_LEN);
-    if(r < 0) return 0;
-    else if(r == 0) return 1; // nothing to read or buffer overflow
-    LOGDBG("fd=%d, message: '%s'", SSL_get_fd(ssl), buf);
-    int got = sl_get_keyval(buf, key, val);
-    if(got == 0){
-        DBG("Comment or empty string");
-        return 1; // empty string
+    if(!line || !*line || !send_fn || !io_ctx) return FALSE;
+    snprintf(buf, sizeof(buf)-1, "%s", line);
+    size_t clen = strlen(buf);
+    // Strip trailing \r or \n
+    while(clen > 0 && (buf[clen-1] == '\r' || buf[clen-1] == '\n')){
+        buf[--clen] = 0;
     }
+    int got = sl_get_keyval(buf, key, val);
+    if(got == 0) return TRUE; // empty string or comment
+
     int h_idx = search_handler(key);
     sl_sock_hresult_e result = RESULT_BADKEY;
     if(-1 != h_idx){
-        if(got == 1){
-            //DBG("getter #%d", h_idx);
-            val[0] = 0; // getter
-        } //else DBG("setter #%d", h_idx);
+        if(got == 1) val[0] = 0; // getter
         result = command_list[h_idx].handler(h_idx, val);
-        //DBG("result: %d", result);
     }else{
-        DBG("Command not found or help?");
-        // check if user asks for help
         if(0 == strcmp(key, "help")){
             for(size_t i = 0; i < HANDLERS_AMOUNT; ++i){
-                snprintf(buf,  IOBUF_LEN-1, "%s: %s\n", command_list[i].command, command_list[i].helpstring);
-                if(!write_string(ssl, buf)) return 0;
+                snprintf(buf, IOBUF_LEN-1, "%s: %s\n", command_list[i].command, command_list[i].helpstring);
+                if(!send_fn(io_ctx, buf)) return FALSE;
             }
             return 1;
         }
     }
-    // now `val` is an answer or error code
     if(result != RESULT_SILENCE) snprintf(buf, IOBUF_LEN-1, "%s\n", sl_sock_hresult2str(result));
     else snprintf(buf, IOBUF_LEN-1, "%s=%s\n", key, val);
-    if(!write_string(ssl, buf)) return 0;
-    return 1;
+    return send_fn(io_ctx, buf);
+}
+
+static int handle_connection(SSL *ssl){
+    char buf[IOBUF_LEN];
+    int r = read_string(ssl, buf, IOBUF_LEN);
+    if(r < 0) return 0;
+    else if(r == 0) return 1;
+    LOGDBG("SSL fd=%d, message: '%s'", SSL_get_fd(ssl), buf);
+    return process_command_line(buf, ssl_reply_cb, ssl);
+}
+
+static void handle_backup_tty(sl_tty_t *tty, sl_ringbuffer_t *rb, double *last_tty_act){
+    int n = sl_tty_read(tty);
+    if(n > 0){
+        *last_tty_act = sl_dtime();
+        if(sl_RB_freesize(rb) < (size_t)n) sl_RB_clearbuf(rb); // prevent stall on garbage
+        sl_RB_write(rb, (uint8_t*)tty->buf, n);
+    }
+    char line[IOBUF_LEN];
+    while(sl_RB_readline(rb, line, sizeof(line)) > 0){
+        LOGDBG("Backup TTY message: '%s'", line);
+        process_command_line(line, tty_reply_cb, tty);
+    }
 }
 
 /**
@@ -130,105 +158,118 @@ static int timeouted_sslaccept(SSL *ssl){
     return FALSE;
 }
 
+// main server process
 void serverproc(SSL_CTX *ctx, int fd){
     int enable = 1;
     if(ioctl(fd, FIONBIO, (void *)&enable) < 0){
         LOGERR("Can't make socket nonblocking");
         ERRX("ioctl()");
     }
-    int nfd = 1; // only one listening socket @start
-    struct pollfd poll_set[BACKLOG+1];
+    sl_tty_t *btty = open_backup_tty();
+    sl_ringbuffer_t *tty_rb = btty ? sl_RB_new(IOBUF_LEN * 4) : NULL;
+    double last_tty_act = 0.;
+
+    // poll_set[0] = listen sock, poll_set[1] = backup tty (if any), poll_set[2..] = SSL clients
+    int base_idx = btty ? 2 : 1;
+    int nfd = base_idx;
+    struct pollfd poll_set[BACKLOG + 2];
     memset(poll_set, 0, sizeof(poll_set));
     poll_set[0].fd = fd;
     poll_set[0].events = POLLIN;
-    SSL *ssls[BACKLOG+1] = {0}; // !!! start from 1 - like in poll_set !!!
-    //double t0 = sl_dtime(), tstart = t0;
-    //char buf[64];
-    //int P = 0;
+    if(btty){
+        poll_set[1].fd = btty->comfd;
+        poll_set[1].events = POLLIN;
+    }
+    SSL *ssls[BACKLOG + 2] = {0};
+
     while(isrunning){
         motors_process();
         io_process();
-        /*double tnow = sl_dtime();
-        if(tnow - t0 > 5. && nfd > 1){ // broadcasting message
-            //DBG("send ping");
-            snprintf(buf, 63, "ping #%d; t=%g\n", ++P, tnow - tstart);
-            int l = strlen(buf);
-            for(int i = nfd-1; i > 0; --i){
-                //DBG("To fd[%d]=%d", i, poll_set[i].fd);
-                write_string(ssls[i], buf);
-            }
-            t0 = tnow;
-        }*/
-        poll(poll_set, nfd, 1); // max timeout - 1ms
-        // check for accept()
+        poll(poll_set, nfd, 1);
+
+        // 1. Check backup RS-485 channel
+        if(btty && (poll_set[1].revents & POLLIN)){
+            handle_backup_tty(btty, tty_rb, &last_tty_act);
+        }
+
+        // 2. Check for new SSL connections
         if(poll_set[0].revents & POLLIN){
             struct sockaddr_in addr;
             socklen_t len = sizeof(addr);
-            int client = accept4(fd, (struct sockaddr*)&addr, &len, SOCK_NONBLOCK); // non-blocking for timeout of SSL_accept
-            if(client < 0) continue; // accept4() error
-            DBG("Connection: %s @ %d (fd=%d)\n", inet_ntoa(addr.sin_addr), ntohs(addr.sin_port), client);
-            LOGMSG("Client %s connected to port %d (fd=%d)", inet_ntoa(addr.sin_addr), ntohs(addr.sin_port), client);
-            if(nfd == BACKLOG + 1){
-                LOGWARN("Max amount of connections: disconnect fd=%d", client);
-                WARNX("Limit of connections reached");
-                send(client, maxcl, sizeof(maxcl)-1, MSG_NOSIGNAL);
-                shutdown(client, SHUT_WR);
-                usleep(50000); // we can't allow client to block us
-                close(client);
-            }else{
-                DBG("New ssl");
-                SSL *ssl = SSL_new(ctx);
-                SSL_set_fd(ssl, client);
-                DBG("Accept");
-                if(timeouted_sslaccept(ssl)){
-                    DBG("OK");
-                    ssls[nfd] = ssl;
-                    memset(&poll_set[nfd], 0, sizeof(struct pollfd));
-                    poll_set[nfd].fd = client;
-                    poll_set[nfd].events = POLLIN;
-                    ++nfd;
-                }else{
-                    LOGERR("SSL_accept()");
-                    WARNX("SSL_accept()");
-                    SSL_shutdown(ssl);
-                    SSL_free(ssl);
-                    send(client, sslerr, sizeof(sslerr)-1, MSG_NOSIGNAL);
+            int client = accept4(fd, (struct sockaddr*)&addr, &len, SOCK_NONBLOCK);
+            if(client >= 0){
+                LOGMSG("Client %s connected to port %d (fd=%d)", inet_ntoa(addr.sin_addr), ntohs(addr.sin_port), client);
+                if(nfd == BACKLOG + base_idx){
+                    LOGWARN("Max amount of connections: disconnect fd=%d", client);
+                    send(client, maxcl, sizeof(maxcl)-1, MSG_NOSIGNAL);
                     shutdown(client, SHUT_WR);
                     usleep(50000);
                     close(client);
+                }else{
+                    SSL *ssl = SSL_new(ctx);
+                    SSL_set_fd(ssl, client);
+                    if(timeouted_sslaccept(ssl)){
+                        ssls[nfd] = ssl;
+                        memset(&poll_set[nfd], 0, sizeof(struct pollfd));
+                        poll_set[nfd].fd = client;
+                        poll_set[nfd].events = POLLIN;
+                        ++nfd;
+                    }else{
+                        LOGERR("SSL_accept()");
+                        SSL_shutdown(ssl);
+                        SSL_free(ssl);
+                        send(client, sslerr, sizeof(sslerr)-1, MSG_NOSIGNAL);
+                        shutdown(client, SHUT_WR);
+                        usleep(50000);
+                        close(client);
+                    }
                 }
             }
         }
-        if(nfd == 1){ // no clients -> stop dome
-            if(fabs(motors_get_speedsetpoint()) > SPEED_TOLERANCE){ // stop motors if speed setpoint > 0 when nobody connected
+
+        // Stop motors if no SSL clients AND backup TTY was silent for > 5s
+        int tty_active = (btty && (sl_dtime() - last_tty_act < 5.0));
+        if(nfd == base_idx && !tty_active){
+            if(fabs(motors_get_speedsetpoint()) > SPEED_TOLERANCE){
                 LOGERR("Stop motors: no clients connected!");
                 motors_stop();
             }
         }
-        // scan connections
-        for(int fdidx = 1; fdidx < nfd; ++fdidx){
-            if((poll_set[fdidx].revents & POLLIN) == 0) continue;
-            int fd = poll_set[fdidx].fd;
-            if(!handle_connection(ssls[fdidx])){ // socket closed
+
+        // 3. Scan SSL connections
+        for(int fdidx = base_idx; fdidx < nfd; ++fdidx){
+            short rev = poll_set[fdidx].revents;
+            if((rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) continue;
+            int cfd = poll_set[fdidx].fd;
+            int drop = (rev & (POLLHUP | POLLERR | POLLNVAL)) ? 1 : !handle_connection(ssls[fdidx]);
+            if(drop){
                 SSL_shutdown(ssls[fdidx]);
                 SSL_free(ssls[fdidx]);
+                ssls[fdidx] = NULL;
                 ERR_clear_error();
-                DBG("Client fd=%d disconnected", fd);
-                LOGMSG("Client fd=%d disconnected", fd);
-                close(fd);
+                LOGMSG("Client fd=%d disconnected", cfd);
+                close(cfd);
                 if(--nfd > fdidx){ // move last FD to current position
                     poll_set[fdidx] = poll_set[nfd];
                     ssls[fdidx] = ssls[nfd];
+                    ssls[nfd] = NULL;
+                    --fdidx; // re-check moved entry on this pass
                 }
             }
         }
     }
-    for(int i = 1; i < nfd; ++i){
-        SSL_shutdown(ssls[i]);
-        SSL_free(ssls[i]);
+
+    for(int i = base_idx; i < nfd; ++i){
+        if(ssls[i]){
+            SSL_shutdown(ssls[i]);
+            SSL_free(ssls[i]);
+        }
+        if(poll_set[i].fd >= 0) close(poll_set[i].fd);
     }
-    motors_stop(); // set stop flag
-    motors_process(); // send stop command
+    if(tty_rb) sl_RB_delete(&tty_rb);
+    if(btty) sl_tty_close(&btty);
+    motors_stop();
+    motors_process();
     motors_close();
 }
 

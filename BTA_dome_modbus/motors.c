@@ -257,15 +257,19 @@ static void motors_process_m(){
         }
         if(flags.change_speed){
             DBG("User asks to change speed to %g", speedSet);
+            int ok = TRUE;
             if(fabs(speedSet) < SPEED_TOLERANCE){ // stop motor
-                modbus_write_register(modbus_ctx, REG_CMD, CMD_STOP);
+                if(modbus_write_register(modbus_ctx, REG_CMD, CMD_STOP) < 0) ok = FALSE;
             }else{ // send command "set speed"
                 uint16_t freq = REVMIN2FREQ(fabs(speedSet));
-                modbus_write_register(modbus_ctx, REG_FREQ_SET, freq);
-                uint16_t dir = (speedSet > 0.) ? CMD_FORWARD : CMD_REVERSE;
-                modbus_write_register(modbus_ctx, REG_CMD, dir);
+                if(modbus_write_register(modbus_ctx, REG_FREQ_SET, freq) < 0) ok = FALSE;
+                else{
+                    uint16_t dir = (speedSet > 0.) ? CMD_FORWARD : CMD_REVERSE;
+                    usleep(20000);
+                    if(modbus_write_register(modbus_ctx, REG_CMD, dir) < 0) ok = FALSE;
+                }
             }
-            flags.change_speed = 0;
+            if(ok) flags.change_speed = 0;
         }
     }
     // set slave N
@@ -281,7 +285,9 @@ static void motors_process_m(){
         if((++error_cnt[curN]) > MAX_ERRORS){ // not answer - set MOT_OFF status
             if(motstates[curN].status != MOT_OFF){
                 motstates[curN].status = MOT_OFF;
-                LOGDBG("Motor %d not responce", curN);
+                motstates[curN].speed = 0.;
+                motstates[curN].current = 0.;
+                LOGWARN("Motor %d disconnected!", curN);
                 DBG("Motor %d not responce", curN);
             }
             error_cnt[curN] = 0;

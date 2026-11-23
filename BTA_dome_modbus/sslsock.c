@@ -16,9 +16,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <resolv.h>
-#include <signal.h>     // pthread_kill
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -34,6 +35,31 @@
 #include "client.h"
 #endif
 
+sl_tty_t *open_backup_tty(){
+    if(!G.backupdev) return NULL;
+    sl_tty_t *tty = sl_tty_new(G.backupdev, G.backupspeed, IOBUF_LEN * 2);
+    if(!tty){
+        LOGERR("Can't allocate TTY struct for %s", G.backupdev);
+        WARNX("Can't allocate TTY struct for %s", G.backupdev);
+        return NULL;
+    }
+    if(G.backupfmt && !sl_tty_setformat(tty, G.backupfmt)){
+        LOGERR("Invalid serial format '%s'", G.backupfmt);
+        WARNX("Invalid serial format '%s'", G.backupfmt);
+        sl_tty_close(&tty);
+        return NULL;
+    }
+    if(!sl_tty_open(tty, 1)){
+        LOGERR("Can't open backup TTY %s @ %d (%s)", G.backupdev, G.backupspeed, G.backupfmt);
+        WARNX("Can't open backup TTY %s", G.backupdev);
+        sl_tty_close(&tty);
+        return NULL;
+    }
+    sl_tty_tmout(1000); // 1ms select timeout inside sl_tty_read
+    LOGMSG("Opened backup TTY %s @ %d (%s)", G.backupdev, G.backupspeed, G.backupfmt);
+    return tty;
+}
+
 #ifdef SERVER
 static int OpenConn(int port){
     int sd = socket(PF_INET, SOCK_STREAM, 0);
@@ -42,8 +68,7 @@ static int OpenConn(int port){
         ERRX("socket()");
     }
     int enable = 1;
-    // allow reuse of descriptor
-    if(setsockopt(sd, SOL_SOCKET,  SO_REUSEADDR, (void *)&enable, sizeof(int)) < 0){
+    if(setsockopt(sd, SOL_SOCKET, SO_REUSEADDR, (void *)&enable, sizeof(int)) < 0){
         LOGERR("Can't apply SO_REUSEADDR to socket");
         ERR("setsockopt()");
     }
@@ -62,43 +87,133 @@ static int OpenConn(int port){
     return sd;
 }
 #else
-static int OpenConn(int port){
-    FNAME();
-    int sd;
-    struct hostent *host;
-    struct sockaddr_in addr;
-    if((host = gethostbyname(G.serverhost)) == NULL ){
-        LOGWARN("gethostbyname(%s) error", G.serverhost);
-        ERR("gethostbyname()");
+void ssl_reconn_reset(ssl_reconn_t *rc){
+    if(!rc) return;
+    if(rc->ssl){
+        SSL_free(rc->ssl);
+        rc->ssl = NULL;
     }
-    sd = socket(PF_INET, SOCK_STREAM, 0);
-    DBG("sd=%d", sd);
-    bzero(&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    //addr.sin_addr.s_addr = *(long*)(host->h_addr);
-    memcpy(&addr.sin_addr, host->h_addr, host->h_length);
-    if(connect(sd, (struct sockaddr*)&addr, sizeof(addr))){
-        close(sd);
-        LOGWARN("Can't connect to %s", G.serverhost);
-        ERR("connect()");
+    if(rc->fd >= 0){
+        close(rc->fd);
+        rc->fd = -1;
     }
-    return sd;
+    rc->state = RECONN_IDLE;
+}
+
+// Non-blocking connection state machine.
+// Returns ready SSL* when connected, or NULL while idle/in-progress.
+SSL *ssl_reconn_step(SSL_CTX *ctx, ssl_reconn_t *rc){
+    if(!ctx || !rc || !G.serverhost) return NULL;
+    double now = sl_dtime();
+
+    switch(rc->state){
+    case RECONN_IDLE:
+        if(rc->last_attempt > 0. && (now - rc->last_attempt < G.reconn_timeout)){
+            return NULL;
+        }
+        rc->last_attempt = now;
+
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(atoi(G.port));
+        if(inet_pton(AF_INET, G.serverhost, &addr.sin_addr) != 1){
+            LOGERR("Invalid IPv4 address '%s'", G.serverhost);
+            return NULL;
+        }
+
+        int sd = socket(PF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if(sd < 0){
+            LOGWARN("socket() error");
+            return NULL;
+        }
+        // set timeout in ms
+        unsigned int user_tmout = (unsigned int)(G.acc_timeout * 1000.);
+        if(user_tmout < 500) user_tmout = 500;
+        setsockopt(sd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_tmout, sizeof(user_tmout));
+
+        int res = connect(sd, (struct sockaddr*)&addr, sizeof(addr));
+        if(res == 0){
+            rc->fd = sd;
+            rc->ssl = SSL_new(ctx);
+            if(!rc->ssl){
+                ssl_reconn_reset(rc);
+                return NULL;
+            }
+            SSL_set_fd(rc->ssl, rc->fd);
+            rc->start_time = now;
+            rc->state = RECONN_SSL_HANDSHAKE;
+        }else if(errno == EINPROGRESS){
+            rc->fd = sd;
+            rc->start_time = now;
+            rc->state = RECONN_TCP_CONNECTING;
+        }else{
+            close(sd);
+        }
+        return NULL;
+
+    case RECONN_TCP_CONNECTING:
+        if(now - rc->start_time > G.acc_timeout){
+            ssl_reconn_reset(rc);
+            return NULL;
+        }
+        struct pollfd pfd = { .fd = rc->fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, 0);
+        if(pr == 0) return NULL; // still connecting
+        if(pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))){
+            ssl_reconn_reset(rc);
+            return NULL;
+        }
+        int so_err = 0;
+        socklen_t len = sizeof(so_err);
+        if(getsockopt(rc->fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0 || so_err != 0){
+            ssl_reconn_reset(rc);
+            return NULL;
+        }
+        rc->ssl = SSL_new(ctx);
+        if(!rc->ssl){
+            ssl_reconn_reset(rc);
+            return NULL;
+        }
+        SSL_set_fd(rc->ssl, rc->fd);
+        rc->start_time = now;
+        rc->state = RECONN_SSL_HANDSHAKE;
+        // fallthrough
+        //  to start handshake immediately
+
+    case RECONN_SSL_HANDSHAKE:
+        if(now - rc->start_time > G.acc_timeout){
+            LOGWARN("SSL handshake timeout");
+            ssl_reconn_reset(rc);
+            return NULL;
+        }
+        int ret = SSL_connect(rc->ssl);
+        if(ret == 1){
+            SSL *ready = rc->ssl;
+            rc->ssl = NULL;
+            rc->fd = -1;
+            rc->state = RECONN_IDLE;
+            return ready;
+        }
+        int err = SSL_get_error(rc->ssl, ret);
+        if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE){
+            return NULL;
+        }
+        LOGWARN("SSL_connect() failed (err=%d)", err);
+        ssl_reconn_reset(rc);
+        return NULL;
+    }
+    return NULL;
 }
 #endif
 
 static SSL_CTX* InitCTX(void){
-    const SSL_METHOD *method;
-    SSL_CTX *ctx;
-    //OpenSSL_add_all_algorithms();
-    //SSL_load_error_strings();
-    method =
+    const SSL_METHOD *method =
 #ifdef CLIENT
-      TLS_client_method();
+        TLS_client_method();
 #else
-      TLS_server_method();
+        TLS_server_method();
 #endif
-    ctx = SSL_CTX_new(method);
+    SSL_CTX *ctx = SSL_CTX_new(method);
     if(!ctx){
         LOGWARN("Can't create SSL context");
         ERRX("SSL_CTX_new()");
@@ -134,16 +249,12 @@ static SSL_CTX* InitCTX(void){
         LOGWARN("Private key does not match the public certificate\n");
         ERRX("Private key does not match the public certificate\n");
     }
-    // don't need as socket would be non-blocking
-    // SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
 #ifdef SERVER
-    SSL_CTX_set_verify(ctx, // Specify that we need to verify the client as well
-       SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-       NULL);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 #else
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 #endif
-    SSL_CTX_set_verify_depth(ctx, 1); // We accept only certificates signed by the CA himself
+    SSL_CTX_set_verify_depth(ctx, 1);
     return ctx;
 }
 
@@ -151,8 +262,8 @@ int open_socket(){
     FNAME();
     SSL_library_init();
     SSL_CTX *ctx = InitCTX();
-    int fd = OpenConn(atoi(G.port));
 #ifdef SERVER
+    int fd = OpenConn(atoi(G.port));
     if(G.emulmode) set_emulation_mode();
     if(!motors_open(G.serialpath, G.serialspeed)){
         LOGERR("Can't open %s @%d", G.serialpath, G.serialspeed);
@@ -164,24 +275,21 @@ int open_socket(){
     DBG("Motors opened: Stop them");
     motors_stop();
     DBG("Inhibit");
-    io_set_relays(0); // turn off all relays
-    io_relay_on(RELAY_BLOCK_MOTORS); // turn on locking relay
+    io_set_relays(0);
+    io_relay_on(RELAY_BLOCK_MOTORS);
     serverproc(ctx, fd);
-#else
-    if(G.terminal) terminal(ctx, fd);
-    else clientproc(ctx, fd);
-#endif
     close(fd);
+#else
+    if(G.terminal) terminal(ctx);
+    else clientproc(ctx);
+#endif
     SSL_CTX_free(ctx);
     return 0;
 }
 
 static int geterrcode(SSL *ssl, int errcode){
     int sslerr = SSL_get_error(ssl, errcode);
-    DBG("ERR: %d", sslerr);
-    if(SSL_ERROR_WANT_READ == sslerr ||
-        SSL_ERROR_WANT_WRITE == sslerr) return 0; // empty call
-    // don't log "zero return" when client disconnected
+    if(SSL_ERROR_WANT_READ == sslerr || SSL_ERROR_WANT_WRITE == sslerr) return 0;
     if(sslerr == SSL_ERROR_ZERO_RETURN) return -1;
     int sd = SSL_get_fd(ssl);
     LOGERR("SSL error %d @client %d", sslerr, sd);
@@ -189,25 +297,13 @@ static int geterrcode(SSL *ssl, int errcode){
     return -1;
 }
 
-/**
- * @brief read_string - read '\n'-terminated string from SSL
- * @param ssl - SSL
- * @param buf - buffer for text
- * @param l - max buf length (including zero)
- * @return amount of bytes read or -1 if client disconnected
- */
 int read_string(SSL *ssl, char *buf, int l){
     if(!ssl || l < 1) return 0;
     int bytes = SSL_peek(ssl, buf, l);
-    //DBG("Peek: %d", bytes);
-    if(bytes < 1){ // nothing to read or error
-        return geterrcode(ssl, bytes);
-    }
+    if(bytes < 1) return geterrcode(ssl, bytes);
     char *eol = memchr(buf, '\n', bytes);
-    if(!eol){ // not found: overflow or no enough symbols
-        if(bytes == l){ // oops: overflow, thow it out
-            SSL_read(ssl, buf, l);
-        }
+    if(!eol){
+        if(bytes == l) SSL_read(ssl, buf, l);
         return 0;
     }
     l = eol - buf + 1;
@@ -215,24 +311,15 @@ int read_string(SSL *ssl, char *buf, int l){
     int total = 0;
     while(l){
         bytes = SSL_read(ssl, ptr, l);
-        //DBG("Read: %d", bytes);
-        if(bytes <= 0){ // error
-            return geterrcode(ssl, bytes);
-        }
+        if(bytes <= 0) return geterrcode(ssl, bytes);
         l -= bytes;
         ptr += bytes;
         total += bytes;
     }
-    ptr[-1] = 0; // replace '\n' with 0
+    if(total > 0) buf[total - 1] = 0;
     return total;
 }
 
-/**
- * @brief write_string - write '\n'-terminated string
- * @param ssl - SSL
- * @param buf - zero-terminated buffer with text (last symbol should be '\n')
- * @return FALSE in case of fail or timeout (1s)
- */
 int write_string(SSL *ssl, char *buf){
     double t0 = sl_dtime();
     int l = strlen(buf);
@@ -240,11 +327,11 @@ int write_string(SSL *ssl, char *buf){
         int written = SSL_write(ssl, buf, l);
         if(written <= 0){
             int err = SSL_get_error(ssl, written);
-            if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE){ // try next time
+            if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE){
                 usleep(10000);
                 continue;
             }
-            return FALSE; // error
+            return FALSE;
         }
         buf += written;
         l -= written;

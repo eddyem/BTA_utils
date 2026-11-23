@@ -27,6 +27,8 @@
 #include "cmdlnopts.h"
 #include "io.h"
 
+// protected mask: user can't turn these relays on/off
+#define PROTECTED_RELAYS ((1 << RELAY_BLOCK_MOTORS) | (1 << RELAY_BLOCK_DOOR))
 
 static modbus_t *modbus_ctx = NULL;
 
@@ -121,6 +123,20 @@ static void chk_inputs(){
 }
 
 static void chk_relays(){
+    //pthread_mutex_lock(&sync_mutex);
+    // Clear any accidental attempts to toggle protected relays via user flags
+    OnFlags &= ~PROTECTED_RELAYS;
+    OffFlags &= ~PROTECTED_RELAYS;
+    for(int i = 0; i < 16; ++i){
+        uint16_t mask = 1 << i;
+        if(OnFlags & mask){
+            RON(i);
+        }else if(OffFlags & mask){
+            ROFF(i);
+        }
+    }
+    OnFlags = OffFlags = 0;
+    // pthread_mutex_unlock(&sync_mutex);
     // if motors are locked turn on light
     if(RelaysState & (1 << RELAY_BLOCK_MOTORS)){
         //DBG("Motors locked -> turn on light");
@@ -129,23 +145,6 @@ static void chk_relays(){
         //DBG("Motors unlocked -> turn off light");
         ROFF(RELAY_LIGHT);
     }
-    // check user flags
-    pthread_mutex_lock(&sync_mutex);
-    if(OnFlags){
-        uint32_t flag = 1;
-        for(int i = 0; i < NRELAYS; ++i, flag <<= 1){
-            if(OnFlags & flag) RON(i);
-        }
-        OnFlags = 0;
-    }
-    if(OffFlags){
-        uint32_t flag = 1;
-        for(int i = 0; i < NRELAYS; ++i, flag <<= 1){
-            if(OffFlags & flag) ROFF(i);
-        }
-        OffFlags = 0;
-    }
-    pthread_mutex_unlock(&sync_mutex);
 }
 
 #undef RON
@@ -157,7 +156,7 @@ void io_process(){
     uint16_t adcbuf[NADCCHNLS];
     uint32_t flag = 1, rstate = 0, istate = 0;
 
-    if(!modbus_ctx || G.io_ID < 1) return;
+    if(G.emulmode || !modbus_ctx || G.io_ID < 1) return;
     if(-1 == modbus_set_slave(modbus_ctx, G.io_ID)){
         WARN("Can't set IO slave ID to %d", G.io_ID);
         return;

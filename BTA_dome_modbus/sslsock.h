@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <usefull_macros.h>
 
 #if ! defined CLIENT && ! defined SERVER
 #error "Define CLIENT or SERVER before including this file"
@@ -43,3 +44,24 @@
 int open_socket();
 int read_string(SSL *ssl, char *buf, int l);
 int write_string(SSL *ssl, char *buf);
+
+sl_tty_t *open_backup_tty();
+
+#ifdef CLIENT
+typedef enum {
+    RECONN_IDLE = 0,
+    RECONN_TCP_CONNECTING,
+    RECONN_SSL_HANDSHAKE
+} reconn_state_e;
+
+typedef struct {
+    reconn_state_e state;
+    int fd;
+    SSL *ssl;
+    double start_time;
+    double last_attempt;
+} ssl_reconn_t;
+
+void ssl_reconn_reset(ssl_reconn_t *rc);
+SSL *ssl_reconn_step(SSL_CTX *ctx, ssl_reconn_t *rc);
+#endif
