@@ -26,10 +26,83 @@
 #include "motors.h"
 #include "server.h"
 
+#define MAX_CLIENT_OUTBUF (64 * 1024)
+
+typedef struct{
+    SSL *ssl;               // client's SSL
+    char *outbuf;           // output buffer
+    size_t outlen;          // length of data in `outbuf`
+    size_t outcap;          // full capacity of `outbuf`
+    double conn_start;      // time of connection start
+    double write_wait_start;// starting time of last writing process
+    int handshaking;        // 1 = SSL_accept in progress, 0 = connection established
+    int dead;               // dead by timeout
+}client_slot_t;
+
 typedef int (*send_reply_fn)(void *ctx, const char *str);
 
 static int ssl_reply_cb(void *ctx, const char *str){
-    return write_string((SSL*)ctx, (char*)str);
+    if(!str || !ctx) return FALSE;
+    client_slot_t *slot = (client_slot_t *) ctx;
+    if(slot->dead) return FALSE;
+    size_t len = strlen(str);
+    if(len == 0) return TRUE;
+
+    if(slot->outlen + len > MAX_CLIENT_OUTBUF){
+        LOGERR("Client output buffer limit exceeded (%zu bytes), dropping client", slot->outlen + len);
+        slot->dead = 1;
+        return FALSE;
+    }
+    if(slot->outlen + len > slot->outcap){
+        size_t newcap = slot->outcap ? slot->outcap * 2 : IOBUF_LEN;
+        while(newcap < slot->outlen + len) newcap *= 2;
+        char *nb = realloc(slot->outbuf, newcap);
+        if(!nb){
+            LOGERR("realloc() failed for client output buffer");
+            slot->dead = 1;
+            return FALSE;
+        }
+        slot->outbuf = nb;
+        slot->outcap = newcap;
+    }
+    memcpy(slot->outbuf + slot->outlen, str, len);
+    slot->outlen += len;
+    if(slot->write_wait_start == 0.){
+        slot->write_wait_start = sl_dtime();
+    }
+    return TRUE;
+}
+
+// return FALSE for [almost] dead client
+static int flush_client_outbuf(client_slot_t *slot){
+    if(!slot || !slot->ssl || slot->dead) return FALSE;
+    if(slot->outlen == 0){
+        slot->write_wait_start = 0.;
+        return TRUE;
+    }
+    if(slot->write_wait_start > 0. && (sl_dtime() - slot->write_wait_start > G.acc_timeout)){
+        LOGERR("Client write timeout (> %.1f s), dropping slow client", G.acc_timeout);
+        return FALSE;
+    }
+    ERR_clear_error();
+    int w = SSL_write(slot->ssl, slot->outbuf, (int)slot->outlen);
+    if(w > 0){
+        if((size_t)w < slot->outlen){
+            memmove(slot->outbuf, slot->outbuf + w, slot->outlen - (size_t)w);
+            slot->outlen -= (size_t)w;
+            slot->write_wait_start = sl_dtime();
+        }else{
+            slot->outlen = 0;
+            slot->write_wait_start = 0.;
+        }
+        return TRUE;
+    }
+    int err = SSL_get_error(slot->ssl, w);
+    if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE){
+        return TRUE; // try next time
+    }
+    LOGERR("SSL_write() failed (err=%d)", err);
+    return 0;
 }
 
 static int tty_reply_cb(void *ctx, const char *str){
@@ -102,21 +175,12 @@ static int process_command_line(const char *line, send_reply_fn send_fn, void *i
                 snprintf(buf, IOBUF_LEN-1, "%s: %s\n", command_list[i].command, command_list[i].helpstring);
                 if(!send_fn(io_ctx, buf)) return FALSE;
             }
-            return 1;
+            return TRUE;
         }
     }
-    if(result != RESULT_SILENCE) snprintf(buf, IOBUF_LEN-1, "%s\n", sl_sock_hresult2str(result));
+    if(result != RESULT_SILENCE) snprintf(buf, IOBUF_LEN-1, "%s", sl_sock_hresult2str(result));
     else snprintf(buf, IOBUF_LEN-1, "%s=%s\n", key, val);
     return send_fn(io_ctx, buf);
-}
-
-static int handle_connection(SSL *ssl){
-    char buf[IOBUF_LEN];
-    int r = read_string(ssl, buf, IOBUF_LEN);
-    if(r < 0) return 0;
-    else if(r == 0) return 1;
-    LOGDBG("SSL fd=%d, message: '%s'", SSL_get_fd(ssl), buf);
-    return process_command_line(buf, ssl_reply_cb, ssl);
 }
 
 static void handle_backup_tty(sl_tty_t *tty, sl_ringbuffer_t *rb, double *last_tty_act){
@@ -133,29 +197,45 @@ static void handle_backup_tty(sl_tty_t *tty, sl_ringbuffer_t *rb, double *last_t
     }
 }
 
-/**
- * @brief timeouted_sslaccept - SSL_accept with timeout
- * @param ssl - SSL
- * @return 1 if connection ready or 0 if error
- */
-static int timeouted_sslaccept(SSL *ssl){
-    double t0 = sl_dtime();
-    while(sl_dtime() - t0 < G.acc_timeout){
-        int x = SSL_accept(ssl);
-        if(x < 0){
-            int sslerr = SSL_get_error(ssl, x);
-            if(SSL_ERROR_WANT_READ == sslerr ||
-                SSL_ERROR_WANT_WRITE == sslerr){
-                usleep(10000);
-                continue;
-            }
-            DBG("SSL error %d", sslerr);
-            return FALSE;
-        }else if(x == 1) return TRUE;
-        else return FALSE; // x == 0 -> unclosed connection
+static void drop_client_slot(struct pollfd *poll_set, client_slot_t *slots, int *nfd, int *fdidx){
+    int idx = *fdidx;
+    int cfd = poll_set[idx].fd;
+    if(slots[idx].ssl){
+        SSL_shutdown(slots[idx].ssl);
+        SSL_free(slots[idx].ssl);
+        slots[idx].ssl = NULL;
     }
-    DBG("Timeout");
-    return FALSE;
+    FREE(slots[idx].outbuf);
+    memset(&slots[idx], 0, sizeof(client_slot_t));
+    ERR_clear_error();
+    LOGMSG("Client fd=%d disconnected", cfd);
+    DBG("Client fd=%d disconnected", cfd);
+    close(cfd);
+    if(--(*nfd) > idx){
+        poll_set[idx] = poll_set[*nfd];
+        slots[idx] = slots[*nfd];
+        memset(&slots[*nfd], 0, sizeof(client_slot_t));
+        --(*fdidx);
+    }
+}
+
+// read client data; return FALSE for dead client
+static int handle_client_read(client_slot_t *slot){
+    char buf[IOBUF_LEN + 1];
+    int l = read_string(slot->ssl, buf, IOBUF_LEN);
+    if(l < 0){
+        LOGERR("Client disconnected or SSL error");
+        return FALSE;
+    }
+    if(l == 0) return TRUE;
+    buf[l] = 0;
+    char *eol = strchr(buf, '\n');
+    if(eol) *eol = 0;
+    eol = strchr(buf, '\r'); // drop '\r'
+    if(eol) *eol = 0;
+    if(buf[0] == 0) return TRUE;
+    DBG("SSL fd=%d, message: '%s'", SSL_get_fd(slot->ssl), buf);
+    return process_command_line(buf, ssl_reply_cb, slot);
 }
 
 // main server process
@@ -173,14 +253,16 @@ void serverproc(SSL_CTX *ctx, int fd){
     int base_idx = btty ? 2 : 1;
     int nfd = base_idx;
     struct pollfd poll_set[BACKLOG + 2];
+    client_slot_t slots[BACKLOG + 2];
     memset(poll_set, 0, sizeof(poll_set));
+    memset(slots, 0, sizeof(slots));
+
     poll_set[0].fd = fd;
     poll_set[0].events = POLLIN;
     if(btty){
         poll_set[1].fd = btty->comfd;
         poll_set[1].events = POLLIN;
     }
-    SSL *ssls[BACKLOG + 2] = {0};
 
     while(isrunning){
         motors_process();
@@ -192,14 +274,14 @@ void serverproc(SSL_CTX *ctx, int fd){
             handle_backup_tty(btty, tty_rb, &last_tty_act);
         }
 
-        // 2. Check for new SSL connections
+        // 2. Accept new TCP connections immediately without blocking on SSL_accept
         if(poll_set[0].revents & POLLIN){
             struct sockaddr_in addr;
             socklen_t len = sizeof(addr);
             int client = accept4(fd, (struct sockaddr*)&addr, &len, SOCK_NONBLOCK);
             if(client >= 0){
                 LOGMSG("Client %s connected to port %d (fd=%d)", inet_ntoa(addr.sin_addr), ntohs(addr.sin_port), client);
-                if(nfd == BACKLOG + base_idx){
+                if(nfd >= BACKLOG + base_idx){
                     LOGWARN("Max amount of connections: disconnect fd=%d", client);
                     send(client, maxcl, sizeof(maxcl)-1, MSG_NOSIGNAL);
                     shutdown(client, SHUT_WR);
@@ -207,62 +289,98 @@ void serverproc(SSL_CTX *ctx, int fd){
                     close(client);
                 }else{
                     SSL *ssl = SSL_new(ctx);
-                    SSL_set_fd(ssl, client);
-                    if(timeouted_sslaccept(ssl)){
-                        ssls[nfd] = ssl;
+                    if(!ssl){
+                        close(client);
+                    }else{
+                        SSL_set_fd(ssl, client);
+                        slots[nfd].ssl = ssl;
+                        slots[nfd].conn_start = sl_dtime();
+                        slots[nfd].handshaking = 1;
                         memset(&poll_set[nfd], 0, sizeof(struct pollfd));
                         poll_set[nfd].fd = client;
-                        poll_set[nfd].events = POLLIN;
+                        poll_set[nfd].events = POLLIN | POLLOUT;
                         ++nfd;
-                    }else{
-                        LOGERR("SSL_accept()");
-                        SSL_shutdown(ssl);
-                        SSL_free(ssl);
-                        send(client, sslerr, sizeof(sslerr)-1, MSG_NOSIGNAL);
-                        shutdown(client, SHUT_WR);
-                        usleep(50000);
-                        close(client);
                     }
                 }
             }
         }
 
+        // 3. Scan SSL connections (both handshaking and active)
+        int active_ssl_clients = 0;
+        for(int fdidx = base_idx; fdidx < nfd; ++fdidx){
+            short rev = poll_set[fdidx].revents;
+            //if((rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) continue;
+            int cfd = poll_set[fdidx].fd;
+            if(rev & (POLLHUP | POLLERR | POLLNVAL)){
+                drop_client_slot(poll_set, slots, &nfd, &fdidx);
+                continue;
+            }
+            if(slots[fdidx].handshaking){
+                if(sl_dtime() - slots[fdidx].conn_start > G.acc_timeout){
+                    LOGERR("SSL_accept() timeout on fd=%d", cfd);
+                    send(cfd, sslerr, sizeof(sslerr)-1, MSG_NOSIGNAL | MSG_DONTWAIT);
+                    drop_client_slot(poll_set, slots, &nfd, &fdidx);
+                    continue;
+                }
+                if(rev & (POLLIN | POLLOUT)){
+                    ERR_clear_error();
+                    int x = SSL_accept(slots[fdidx].ssl);
+                    if(x == 1){
+                        slots[fdidx].handshaking = 0;
+                        poll_set[fdidx].events = POLLIN;
+                        ++active_ssl_clients;
+                        DBG("SSL handshake completed on fd=%d", cfd);
+                    }else{
+                        int err = SSL_get_error(slots[fdidx].ssl, x);
+                        if(err == SSL_ERROR_WANT_READ){
+                            poll_set[fdidx].events = POLLIN;
+                        }else if(err == SSL_ERROR_WANT_WRITE){
+                            poll_set[fdidx].events = POLLOUT;
+                        }else{
+                            LOGERR("SSL_accept() failed on fd=%d (err=%d)", cfd, err);
+                            send(cfd, sslerr, sizeof(sslerr)-1, MSG_NOSIGNAL | MSG_DONTWAIT);
+                            drop_client_slot(poll_set, slots, &nfd, &fdidx);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            ++active_ssl_clients;
+            if(rev & POLLIN){
+                if(!handle_client_read(&slots[fdidx])){
+                    drop_client_slot(poll_set, slots, &nfd, &fdidx);
+                    continue;
+                }
+            }
+            if(slots[fdidx].outlen > 0){
+                if(!flush_client_outbuf(&slots[fdidx])){
+                    drop_client_slot(poll_set, slots, &nfd, &fdidx);
+                    continue;
+                }
+            }
+            if(slots[fdidx].dead){
+                drop_client_slot(poll_set, slots, &nfd, &fdidx);
+                continue;
+            }
+            poll_set[fdidx].events = POLLIN | (slots[fdidx].outlen > 0 ? POLLOUT : 0);
+        }
+
         // Stop motors if no SSL clients AND backup TTY was silent for > 5s
         int tty_active = (btty && (sl_dtime() - last_tty_act < 5.0));
-        if(nfd == base_idx && !tty_active){
+        if(active_ssl_clients == 0 && !tty_active){
             if(fabs(motors_get_speedsetpoint()) > SPEED_TOLERANCE){
                 LOGERR("Stop motors: no clients connected!");
                 motors_stop();
             }
         }
-
-        // 3. Scan SSL connections
-        for(int fdidx = base_idx; fdidx < nfd; ++fdidx){
-            short rev = poll_set[fdidx].revents;
-            if((rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) continue;
-            int cfd = poll_set[fdidx].fd;
-            int drop = (rev & (POLLHUP | POLLERR | POLLNVAL)) ? 1 : !handle_connection(ssls[fdidx]);
-            if(drop){
-                SSL_shutdown(ssls[fdidx]);
-                SSL_free(ssls[fdidx]);
-                ssls[fdidx] = NULL;
-                ERR_clear_error();
-                LOGMSG("Client fd=%d disconnected", cfd);
-                close(cfd);
-                if(--nfd > fdidx){ // move last FD to current position
-                    poll_set[fdidx] = poll_set[nfd];
-                    ssls[fdidx] = ssls[nfd];
-                    ssls[nfd] = NULL;
-                    --fdidx; // re-check moved entry on this pass
-                }
-            }
-        }
     }
 
     for(int i = base_idx; i < nfd; ++i){
-        if(ssls[i]){
-            SSL_shutdown(ssls[i]);
-            SSL_free(ssls[i]);
+        if(slots[i].ssl){
+            SSL_shutdown(slots[i].ssl);
+            SSL_free(slots[i].ssl);
+            FREE(slots[i].outbuf);
         }
         if(poll_set[i].fd >= 0) close(poll_set[i].fd);
     }

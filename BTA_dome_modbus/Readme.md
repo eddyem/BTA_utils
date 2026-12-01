@@ -6,26 +6,26 @@ The product is a two‑part system for controlling BTA dome driven by a set of A
 **ESQ‑770** frequency converters and a **Modbus I/O board** (relays, discrete inputs, ADC):
 
 * **`dome_server`** — runs on the machine connected to the RS‑485 bus. It talks Modbus RTU to the
-frequency converters and the I/O board, and serves an SSL/TLS socket with a simple ASCII line
-protocol.
-* **`dome_client`** — connects to the server, keeps the dome shared‑memory block (`bta_shdata`) up
-to date, drives the motors according to commands from the higher‑level control system, and can also
-be used interactively in *terminal mode*.
+frequency converters and the I/O board, and serves an SSL/TLS socket (and an optional backup RS‑485
+port) with a simple ASCII line protocol.
+* **`dome_client`** — connects to the server (over TLS and/or backup RS‑485), keeps the dome
+shared‑memory block (`bta_shdata`) up to date, drives the motors according to commands from the
+higher‑level control system, and can also be used interactively in *terminal mode*.
 
-Both binaries share the same argument parser, daemonization code, and SSL socket layer. The client
-and server are mutually exclusive builds of the same sources (`-DCLIENT` / `-DSERVER`). Also both 
-can use backup link over RS-485 in case the TCP/IP connection is lost.
+Both binaries share the same argument parser, daemonization code, and SSL/TTY transport layer. The
+client and server are mutually exclusive builds of the same sources (`-DCLIENT` / `-DSERVER`). Both
+sides support a backup link over RS‑485 in case the TCP/IP connection is lost or unavailable.
 
 Key properties:
 
 | Property | Value |
 |---|---|
-| Transport | TCP + TLS (min. TLS 1.2), mutual authentication |
+| Transport | TCP + TLS (min. TLS 1.2), mutual authentication + optional backup RS‑485 |
 | Default port | 4444 |
 | Protocol | newline‑terminated ASCII, `key` (getter) or `key=value` (setter) |
 | Motor bus | Modbus RTU over RS‑485, 10 drives, IDs 1…10 |
 | Max SSL clients | 10 (`BACKLOG`) |
-| Network timeout | 1 s (configurable) |
+| Network timeout | 5 s (configurable via `-t` / `--timeout`) |
 
 
 ## 2. Repository layout
@@ -33,17 +33,17 @@ Key properties:
 | File | Purpose |
 |---|---|
 | `main.c` | Entry point: init, parse args, start daemon |
-| `cmdlnopts.c/.h` | Command line / config file parsing, global `G` structure |
+| `cmdlnopts.c/.h` | Command line / config file parsing, hostname resolution, global `G` structure |
 | `daemon.c/.h` | Daemonization, PID file, signal handling, child supervision |
-| `sslsock.c/.h` | SSL context creation, socket open/connect, `read_string()` |
-| `client.c/.h` | Client main loop, terminal mode, motor polling, speed control |
-| `server.c/.h` | Server poll loop, connection handling, command dispatch, handlers |
+| `sslsock.c/.h` | SSL context creation, non‑blocking reconnect FSM, `read_string()`, `write_string()`, backup TTY open |
+| `client.c/.h` | Client main loop, terminal mode, transport failover (SSL/RS‑485), motor polling, speed control |
+| `server.c/.h` | Server poll loop, non‑blocking SSL handshake, buffered replies, backup TTY handling, command dispatch |
 | `motors.c/.h` | Modbus motor control, state cache, emulation, logging |
 | `io.c/.h` | Modbus I/O board: relays, inputs, ADC, safety interlock logic |
 | `esq770.h` | ESQ‑770 register map, command/status codes, unit conversions |
 | `handlers_list.h` | X‑macro list of protocol commands (must stay sorted!) |
 | `Makefile` | Build rules for `dome_client` / `dome_server` |
-| `bta_shdata.c/.h` | shared memory with the dome control subsystem |
+| `bta_shdata.c/.h` | Shared memory and command queues with the dome control subsystem |
 
 
 ## 3. Building
@@ -58,6 +58,7 @@ make xclean     # clean + remove binaries
 Dependencies:
 
 * [`libusefull_macros`](https://github.com/eddyem/snippets_library) (logging, CLI parsing, config files, time helpers)
+  (logging, CLI parsing, config files, TTY/ringbuffer helpers, time helpers)
 * OpenSSL (`libssl`, `libcrypto`)
 * [`libmodbus`](https://github.com/stephane/libmodbus) (server only)
 * `libcrypt` (client only)
@@ -69,13 +70,14 @@ builds the debug variant. Use `make DEF=...` to append extra defines.
 * Binaries are `dome_server` and `dome_client`; objects go to `mkserver/` and `mkclient/`
 respectively.
 * The debug build passes `-DEBUG`, which GCC interprets as `-D EBUG`, i.e. it defines the `EBUG`
-macro used throughout the code for verbose diagnostic printing.
+macro used throughout the code for verbose diagnostic printing and disabling daemonization.
 
 
 ## 4. Architecture
 
 ```
  higher-level control (GUI / SHM)                    operator (terminal mode)
+
             |                                                 |
        bta_shdata  <--- dome_client ---TLS (+RS-485)---> dome_server
                                                               |
@@ -88,14 +90,15 @@ macro used throughout the code for verbose diagnostic printing.
 * The **client** reads the shared memory block `sdat` (dome speed command, lock flags, telescope
 position, server PID, etc.), polls motor state from the server in a round‑robin fashion, writes
 averaged state and SEW data back into SHM, and sends status messages to the GUI via
-`SendMessage()`.
+`SendMessage()`. If the SSL connection drops or times out, it transparently fails over to the
+backup RS‑485 channel while attempting non‑blocking SSL reconnection in the background.
 * The **server** is a poll‑driven event loop: every iteration it advances the motor state machine,
-processes the I/O board, and serves any pending SSL traffic.
-* Both sides are non‑blocking; the server uses `poll()` with an 1 ms timeout, the client sleeps ~100
-ms per cycle.
+processes the I/O board, and serves any pending SSL or backup RS‑485 traffic.
+* Both sides are non‑blocking; the server uses `poll()` with a 1 ms timeout, the client sleeps
+~100 ms per cycle (or ~10 ms in terminal mode).
 
 
-## 5. SSL layer (`sslsock.c`)
+## 5. SSL & Transport Layer (`sslsock.c`)
 
 `open_socket()`:
 
@@ -104,16 +107,20 @@ ms per cycle.
 2. Requires TLS ≥ 1.2.
 3. Loads the CA file (`-a`, default `ca_cert.pem`); on the server side the CA list is also loaded
 so the client certificate can be requested.
-4. Loads the certificate (`-c`) and private key (`-k`), checks key/cert match.
+4. Loads the certificate (`-c`) and private key (`-k`), checks key/cert match, and enables
+`SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`.
 5. Verification:
   * **Server**: `SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT` — a valid client certificate
-  signed by the CA is mandatory.
+  signed by the CA is mandatory; `SSL_OP_IGNORE_UNEXPECTED_EOF` is set.
   * **Client**: `SSL_VERIFY_PEER`.
   * Verification depth is limited to 1 (only certificates signed directly by the CA are accepted).
-6. Opens the socket:
-  * **Server**: `bind()` to `INADDR_ANY:<port>` with `SO_REUSEADDR`, then `listen(BACKLOG)`.
-  * **Client**: resolves `--server` via `gethostbyname()` and `connect()`s.
-7. Opens the optional backup link over RS-485.
+6. Starts transport:
+  * **Server**: `OpenConn()` binds to `INADDR_ANY:<port>` with `SO_REUSEADDR`, calls
+  `listen(BACKLOG)`, opens the Modbus bus, inhibits motors, and enters `serverproc()`.
+  * **Client**: enters `terminal()` (if `-T`) or `clientproc()`, which opens the optional backup
+  RS‑485 device via `open_backup_tty()` and drives the non‑blocking SSL connection state machine
+  `ssl_reconn_step()` (`RECONN_IDLE` → `RECONN_TCP_CONNECTING` → `RECONN_SSL_HANDSHAKE`) with
+  `TCP_USER_TIMEOUT` set according to `--timeout`.
 
 `read_string(ssl, buf, l)` reads one `\n`‑terminated line:
 
@@ -127,7 +134,7 @@ treated as “nothing yet”.
 
 ## 6. Protocol
 
-Text, one message per line, `\n` terminator. It is unacceptable to end a message with `\r\n`.
+Text, one message per line, `\n` terminator (trailing `\r` characters are stripped by the server).
 
 ### 6.1 Message forms
 
@@ -140,8 +147,8 @@ Text, one message per line, `\n` terminator. It is unacceptable to end a message
 
 The client side (`send_motor_command()`) distinguishes getters from setters by the presence of `=`,
 and treats the four uppercase tokens above as setter results. In practice only `motnum`,
-`motstatus`, `motspeed`, `motcurrent`, `speed`, `stop`, `nmotors`, `forbidden` are used by the
-client.
+`motstatus`, `motspeed`, `motcurrent`, `speed`, and `stop` are actively sent by the background
+client daemon.
 
 ### 6.2 Result codes
 
@@ -220,44 +227,57 @@ Relays (16 bits, only some are populated):
 
 `main()` → `sl_init()` → `parse_args()` → `start_daemon()` → `open_socket()` → `serverproc()`.
 
-`start_daemon()` (in `daemon.c`) validates the port (1024…65535) and that certificate/key files can
-be opened; optionally opens the log file; installs signal handlers; checks for an already‑running
-instance via the PID file; then daemonizes and runs the supervision loop:
+`parse_args()` converts certificate/key/CA paths to absolute form via `realpath()` and verifies
+they are readable before daemonizing.
+
+`start_daemon()` (in `daemon.c`) validates the port (1024…65535); optionally opens the log file;
+installs signal handlers; checks for an already‑running instance via the PID file; then daemonizes
+(unless compiled with `-DEBUG`) and runs the supervision loop:
 
 * The **master** forks a child, waits for it, logs the child’s lifetime, and respawns after 5 s.
 Logging is throttled if children die faster than 30 s.
 * The **child** sets `PR_SET_PDEATHSIG = SIGTERM` (it is killed when the master dies), sets
-`isrunning = TRUE` and runs the main loop.
+`isrunning = TRUE` and runs `open_socket()`.
 
 Signals: `SIGTERM`, `SIGINT`, `SIGQUIT` set `isrunning = FALSE` and exit (after removing the PID
-file); `SIGTSTP` and `SIGHUP` are ignored.
+file); `SIGPIPE` and `SIGTSTP` are ignored.
 
 ### 8.2 Main loop (`serverproc()`)
 
 1. `motors_process()` — advance the motor state machine (one motor per call plus queued commands).
 2. `io_process()` — read inputs/relays/ADC from the I/O board and apply the safety logic.
-3. `poll(..., 1 ms)`.
-4. On the listening socket: `accept4(..., SOCK_NONBLOCK)`, then `SSL_new()` + timeout‑protected
-`SSL_accept()` (bounded by `--timeout`). On failure the client is sent an error and disconnected.
-Up to `BACKLOG` (10) clients are served.
-5. For each readable client: `handle_connection()` — read one line, parse `key[=value]`, dispatch
-to the handler, write the reply. On disconnect the last poll entry is moved into the freed slot.
+3. `poll(..., 1 ms)` over the listening socket, optional backup RS‑485 descriptor, and active
+client slots.
+4. **Backup RS‑485 channel**: `handle_backup_tty()` reads incoming bytes into a ring buffer,
+extracts `\n`‑terminated lines, processes commands via `process_command_line()`, and writes replies
+directly back to the serial port.
+5. **Accepting SSL clients**: `accept4(..., SOCK_NONBLOCK)` allocates a `client_slot_t` (up to
+`BACKLOG` = 10 simultaneous clients) and performs non‑blocking `SSL_accept()` bounded by
+`--timeout`.
+6. **Client I/O**: `handle_client_read()` reads one line and queues replies into a dynamically grown
+per‑slot output buffer (`ssl_reply_cb()`, capped at `MAX_CLIENT_OUTBUF` = 64 KB).
+`flush_client_outbuf()` drains the buffer via non‑blocking `SSL_write()`, dropping clients that
+exceed the buffer limit or stall longer than `--timeout`.
+7. **Safety watchdog**: if there are zero active SSL clients **and** the backup RS‑485 channel has
+been silent for more than 5.0 seconds while motors are commanded to move, `motors_stop()` is
+triggered automatically.
 
-On exit the server stops all motors and closes the Modbus connection.
+On exit the server closes all client SSL sessions, closes the backup TTY, stops all motors, and
+closes the Modbus connection.
 
 ### 8.3 Motor control (`motors.c`)
 
 * One Modbus RTU context for the whole process, shared with `io.c` via `io_set_ctx()`.
-* **Shared‑memory‑like state** in the server: `motstates[10]`, `n_working_motors`, speed/current
+* **Shared‑memory‑like state** in the server: `motstates`, `n_working_motors`, speed/current
 setpoints, and a bit‑flag word (`stop`, `change_speed`, `change_current`), all protected by
 `statemutex`.
 * **Setter path** (`motors_set_speedsetpoint()`, `motors_set_curntsetpoint()`, `motors_stop()`)
 only sets flags; the actual bus traffic happens in `motors_process_m()`:
   * Commands are sent to the **broadcast** slave address 0 (`modbus_set_slave(ctx, 0)`) without
-  checking the return code (what's impossible in broadcast mode).
+  checking the return code (impossible in broadcast mode).
   * `stop` → `CMD_STOP` on `REG_CMD`, setpoint zeroed.
-  * Speed change: if `|speed| < SPEED_TOLERANCE` → `CMD_STOP`; otherwise write
-  `CMD_FORWARD`/`CMD_REVERSE` to `REG_CMD` and `REVMIN2FREQ(|speed|)` to `REG_FREQ_SET`.
+  * Speed change: if `|speed| < SPEED_TOLERANCE` → `CMD_STOP`; otherwise write `REVMIN2FREQ(|speed|)`
+  to `REG_FREQ_SET`, wait 20 ms, and write `CMD_FORWARD`/`CMD_REVERSE` to `REG_CMD`.
   * Setting a speed requires `n_working_motors ≥ MIN_WORKING_MOTORS` (1); otherwise `RESULT_FAIL`.
   * `|speed| > MAX_SPEED` (655 rev/min) → `RESULT_BADVAL`.
   * Changing the current setpoint is currently a stub (`change_current` is cleared without bus
@@ -275,10 +295,11 @@ and amperes; maps statuses:
 
 ### 8.4 Motor logging
 
-`start_log()` opens `<mldir>/<prefix>_NN.log` (append mode) for each motor (default prefix `motor`,
-default directory `/tmp`). Each poll writes `time<TAB>speed<TAB>current`, but only while the motor
-is `MOT_RUN`. `stop_log()` closes them. Prefixes are validated (`set_logfile_prefix()` rejects `/`,
-`%`, control characters and non‑ASCII, and limits length to 31).
+`start_log()` opens `<mldir>/<prefix>_NN.log` (in `"w"` truncate/create mode) for each motor
+(default prefix `motor`, default directory `/tmp`). Each poll writes `time<TAB>speed<TAB>current`,
+but only while the motor is `MOT_RUN`. `stop_log()` closes them. Prefixes are validated
+(`set_logfile_prefix()` rejects `/`, `%`, control characters and non‑ASCII, and limits length to
+31).
 
 ### 8.5 Emulation mode
 
@@ -301,8 +322,9 @@ mutex, then runs the interlock logic.
   the motors blocked.
   * Otherwise the door is blocked and locked; if somebody is on the nest without the telescope, the
   open‑door request is honoured.
-* **Relays → relays** (`chk_relays()`): motors blocked ⇒ light on, otherwise off. Pending user
-requests (`OnFlags`/`OffFlags`) are applied and cleared.
+* **Relays → relays** (`chk_relays()`): protected relays (`RELAY_BLOCK_MOTORS`, `RELAY_BLOCK_DOOR`)
+are stripped from user `OnFlags`/`OffFlags` masks before applying; motors blocked ⇒ light on,
+otherwise off.
 * Public API: `io_read_inputs()`, `io_read_relays()`, `io_read_adc()`, `io_relay_on()`,
 `io_relay_off()`, `io_set_relays()`.
 * At server start, `io_set_relays(0)` turns everything off and then `RELAY_BLOCK_MOTORS` is
@@ -311,24 +333,34 @@ switched on (inhibit by default).
 
 ## 9. Client
 
-### 9.1 Connection setup
+### 9.1 Connection setup & failover
 
-`clientproc()` / `terminal()` create an SSL connection (`openConn()`), make the socket
-non‑blocking, attach the shared memory block (`get_shm_block(&sdat, ClientSide)` — may fail if the
-SHM block is not created by the higher‑level system), the command queues (`mcmd`, `ocmd`, `ucmd`),
-and publish `DomeSEW_N = MOTORS_AMOUNT`.
+At least one transport (`--server` or `--backupdev`) must be specified.
+
+* `clientproc()` / `terminal()` open the optional backup RS‑485 port (`open_backup_tty()`) and
+initiate a non‑blocking SSL connection (`ssl_reconn_step()`). `clientproc()` waits up to
+`reconn_timeout` for the initial SSL handshake before falling back to RS‑485.
+* `send_motor_command()` sends requests over SSL when connected, or over the half‑duplex RS‑485
+port (flushing stale RX bytes before writing and increasing the reply timeout by 2.5×). If SSL
+write, read, or reply timeout fails, SSL is immediately dropped and the command is retried over
+RS‑485 if configured.
+* In daemon mode, `clientproc()` attaches the shared memory block (`get_shm_block(&sdat, ClientSide)`
+— aborts if missing), opens command queues (`mcmd`, `ocmd`, `ucmd`), and publishes
+`DomeSEW_N = MOTORS_AMOUNT`.
 
 ### 9.2 Background (daemon) mode — `clientproc()`
 
 Every ~100 ms:
 
-1. `process_system(ssl)`:
+1. If SSL is disconnected and `--server` is set, advance `ssl_reconn_step()` (spending up to 200 ms
+per cycle to restore the TLS session).
+2. `process_system(&conn)`:
   * **SHM watchdog**: if `M_time` lags more than `T_sync_lost` behind wall time, or
   `check_shm_block()` fails, the client tolerates 9 failures and exits on the 10th.
   * **Model mode**: if the SHM reports `UseModel == FullModel`, the client logs a warning once, sends
   an emergency stop, and suspends control until the model mode ends.
-  * **Server liveness** (unless `--emulation`): `kill(ServPID, 0)`; two consecutive failures
-  terminate the client.
+  * **Server liveness** (unless `--emulation`): `kill(ServPID, 0)`; terminates the client if the
+  main BTA server process is dead.
   * **Motor polling**: round‑robin over 10 motors with 4 commands each — `motnum=N`, `motstatus`,
   `motspeed`, `motcurrent`. The active‑motor data feed the `SEWD` variables (`statusSEWD`,
   `vel_SEWD`, `currentSEWD`) for `indexSEWD`.
@@ -337,22 +369,24 @@ Every ~100 ms:
   generate `MesgFault`/`MesgInfor` messages to the GUI; an unresponsive motor in error state
   generates `MesgWarn`.
   * `chk_dome_speed()`: translates the SHM `Dome_Speed` state (`D_Off`, `D_Lplus/Lminus`,
-  `D_Mplus/Mminus`, `D_Hplus/Hminus`) into ±`LSpeed`/`MSpeed`/`HSpeed` (±71/350/610 rev/min). The
-  command is (re)sent every `speedchk_interval` seconds until the measured speed is within
-  `SPEED_TOLERANCE` of the setpoint. `D_Locked` forces a stop.
-2. Drain and log any unsolicited data from the server.
+  `D_Mplus/Mminus`, `D_Hplus/Hminus`) into ±`LSpeed`/`MSpeed`/`HSpeed` (±71/350/610 rev/min),
+  updates `speedSEWD`, and verifies the setpoint by reading back `speed`. The command is (re)sent
+  every `speedchk_interval` seconds until the measured speed is within `SPEED_TOLERANCE` of the
+  setpoint. `D_Locked` forces a stop.
+3. Drain and log any unsolicited data from the active transport.
 
 On exit: `stop_all()` sends `stop` up to 5 times (100 ms apart); if all attempts fail, an error is
-logged; otherwise `Dome_Speed` is reset.
+logged; otherwise `Dome_Speed` and `speedSEWD` are reset.
 
 ### 9.3 Terminal mode — `terminal()`
 
-Enabled by `-T`. Before daemonizing (so it works without detaching), the client offers a raw line
-pipe:
+Enabled by `-T`. Runs interactively before daemonizing:
 
-* `> ` prompt; each line read from stdin is written to the SSL connection.
+* Displays a transport‑aware prompt: `SSL> `, `RS485> `, or `(connecting...)> `.
+* Automatically reconnects SSL in the background when `--server` is given, and fails over to
+RS‑485 (resending the last command) if an SSL reply times out.
 * Every reply line is printed as `< reply`.
-* `Ctrl‑D` or a write error ends the session.
+* `Ctrl‑D` ends the session.
 
 The shared memory block and automatic motor polling are **not** used in this mode.
 
@@ -407,24 +441,23 @@ WARN).
 | `-p`, `--port` | string | `4444` | TCP port |
 | `-v`, `--verbose` | int (optional) | 0 | verbosity level |
 | `-a`, `--ca` | file | `ca_cert.pem` | CA certificate |
-| `-t`, `--timeout` | double | 1 s | network timeout (accept, command reply) |
+| `-t`, `--timeout` | double | 5 s | network timeout (handshake, write, command reply) |
 | `-C`, `--conffile` | file | — | configuration file |
-| `-B`, `--backupspeed` | int    | 9600 | backup RS-485 speed       |
-| `-F`, `--backupfmt`   | string | 8N1  | backup RS-485 format      |
-| `-b`, `--backupdev`   | file   | —    | backup RS-485 device path |
+| `-b`, `--backupdev` | file | — | backup RS‑485 device path (e.g. `/dev/ttyS1`) |
+| `-B`, `--backupspeed` | int | 9600 | backup RS‑485 speed |
+| `-F`, `--backupfmt` | string | `8N1` | backup RS‑485 format (e.g. `8E2`, `8N1`) |
 
-
-The certificate and private key files must have absolute path as are opened after daemonisation
-and `chroot('/')`.
+Certificate, private key, and CA paths are canonicalized via `realpath()` and checked for read
+access during argument parsing before daemonization.
 
 ### Server only
 
 | Option | Argument | Default | Description |
 |---|---|---|---|
 | `-e`, `--emulation` | — | off | emulation mode (no hardware) |
-| `-d`, `--serialdev` | file | — | RS‑485 device path (absolute) |
+| `-d`, `--serialdev` | file | — | RS‑485 device path |
 | `-s`, `--serialspeed` | int | — | serial port speed |
-| `-D`, `--mldir` | dir | `/tmp` | directory for motor log files (absolute) |
+| `-D`, `--mldir` | dir | `/tmp` | directory for motor log files |
 | `-i`, `--ioid` | int | −1 | Modbus ID of the I/O board (disabled if < 1) |
 
 ### Client only
@@ -432,11 +465,11 @@ and `chroot('/')`.
 | Option | Argument | Default | Description |
 |---|---|---|---|
 | `-M`, `--mottmout` | double | 10 s | interval for re‑sending the speed command until it is reached |
-| `-s`, `--server` | host | — (required) | server name or IP |
+| `-s`, `--server` | host | — | server hostname or IPv4 (required unless `-b` is given) |
 | `-L`, `--lostsync` | double | 5 s | shared‑memory “lost synchronization” timeout |
 | `-e`, `--emulation` | — | off | run even if the SHM reports emulation mode |
 | `-T`, `--terminal` | — | off | interactive terminal mode |
-| `-R`, `--reconn` | double | 10 s | socket reconnect timeout, s |
+| `-R`, `--reconn` | double | 10 s | socket reconnect interval, s |
 
 Note that `-s` has different meanings in the server (`serialspeed`) and client (`server`) builds —
 the option tables are compiled conditionally.
@@ -444,7 +477,7 @@ the option tables are compiled conditionally.
 
 ## 12. Tuning constants
 
-`motors.h` / `esq770.h`:
+`motors.h` / `esq770.h` / `sslsock.h` / `server.c`:
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -459,7 +492,8 @@ the option tables are compiled conditionally.
 | `MODBUS_RESPONSE_TIMEOUT` | 100000 | µs |
 | `EMUL_ACCEL` | 10000 | min⁻² |
 | `BACKLOG` | 10 | max simultaneous SSL clients |
-| `IOBUF_LEN` / `SL_VAL_LEN` / `SL_KEY_LEN` | 256 / (external) | protocol buffer sizes |
+| `IOBUF_LEN` | 256 | protocol line buffer size |
+| `MAX_CLIENT_OUTBUF` | 65536 | max queued output bytes per SSL client (64 KB) |
 
 
 ## 13. Client ↔ shared memory integration
@@ -488,13 +522,15 @@ debugger.
 `stoplog` are actions; any `=value` they receive is ignored.
 * The relay getters of `relayon`, `relayoff`, `relayset` are identical (they all return the full
 relay mask); the setter forms differ.
+* `RELAY_BLOCK_MOTORS` and `RELAY_BLOCK_DOOR` are protected in `chk_relays()` from direct
+modification via `relayon`/`relayoff`/`relayset` (use `forbidden=0|1` for motor inhibition).
 * The server **broadcasts** motion commands (slave 0) and therefore does not verify their
 execution; confirmation happens only indirectly through the client’s periodic speed polling and
 re‑sending.
 * Motor speed commands are accepted only when at least `MIN_WORKING_MOTORS` drives are alive;
 otherwise `RESULT_FAIL` is returned.
-* `read_string()` silently drops a line that does not fit into the buffer; keep `IOBUF_LEN` in mind
-for custom clients.
+* `read_string()` silently drops a line that does not fit into `IOBUF_LEN`; keep this buffer limit
+in mind for custom clients.
 * The I/O board’s safety logic runs before the relay state is refreshed, so user relay requests
 issued in the same iteration may be overwritten by the interlock rules on the next pass.
 

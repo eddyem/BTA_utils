@@ -67,13 +67,19 @@ static double set_speed = 0.;
 static void drop_ssl(conn_state_t *conn){
     if(!conn || !conn->ssl) return;
     int fd = SSL_get_fd(conn->ssl);
-    SSL_shutdown(conn->ssl);
+    if(SSL_is_init_finished(conn->ssl)) SSL_shutdown(conn->ssl);
     SSL_free(conn->ssl);
     if(fd >= 0) close(fd);
     conn->ssl = NULL;
     ERR_clear_error();
-    if(conn->tty) LOGWARN("SSL connection lost, switching to backup RS-485 channel");
-    else LOGERR("SSL connection lost and no backup RS-485 configured");
+    if(!isrunning) return;
+    if(conn->tty){
+        LOGWARN("SSL connection lost, switching to backup RS-485 channel");
+        WARNX("SSL connection lost, switching to backup RS-485 channel");
+    }else{
+        LOGERR("SSL connection lost and no backup RS-485 configured");
+        WARNX("SSL connection lost and no backup RS-485 configured");
+    }
 }
 
 static int SSL_nbread(conn_state_t *conn, char *buf, int bufsz){
@@ -84,7 +90,7 @@ static int SSL_nbread(conn_state_t *conn, char *buf, int bufsz){
         return 0;
     }
     if(fds.revents & (POLLHUP | POLLERR | POLLNVAL)) return -1;
-    if(fds.revents & POLLIN){
+    if((fds.revents & POLLIN) || SSL_pending(conn->ssl) > 0){
         return read_string(conn->ssl, buf, bufsz);
     }
     return 0;
@@ -98,6 +104,7 @@ static int TTY_nbread(conn_state_t *conn, char *buf, int bufsz){
         sl_RB_write(conn->tty_rb, (uint8_t*)conn->tty->buf, n);
     }
     ssize_t l = sl_RB_readline(conn->tty_rb, buf, bufsz);
+//    if(l > 0) DBG("Got %zd bytes over serial", l);
     return (l > 0) ? (int)l : 0;
 }
 
@@ -105,6 +112,7 @@ static int transport_write(conn_state_t *conn, char *buf){
     if(conn->ssl){
         if(write_string(conn->ssl, buf)) return TRUE;
         drop_ssl(conn);
+        DBG("SSL dropped");
         // Fall through to backup TTY immediately if available
     }
     if(conn->tty){
@@ -124,6 +132,7 @@ static int transport_nbread(conn_state_t *conn, char *buf, int bufsz){
             drop_ssl(conn);
             return -1;
         }
+//        if(l > 0) DBG("Got %d bytes over SSL", l);
         return l;
     }
     if(conn->tty){
@@ -189,6 +198,7 @@ retry_cmd:
     }
     // If timed out on SSL (e.g. blackholed by firewall), drop SSL immediately and retry via RS-485
     if(conn->ssl){
+        DBG("Lost SSL connection");
         drop_ssl(conn);
         if(!retried_tty && conn->tty){
             retried_tty = TRUE;
@@ -230,6 +240,7 @@ static int chkm(conn_state_t *conn, int motno){
 
 static int check_motor(conn_state_t *conn, int motno){
     char msg[128];
+    DBG("Check motor #%d", motno);
     if(!conn || motno < 0 || motno >= MOTORS_AMOUNT) return FALSE;
     int ret = chkm(conn, motno);
     if(ret < 0){
@@ -314,15 +325,20 @@ static void chk_dome_speed(conn_state_t *conn){
 
 static int process_system(conn_state_t *conn){
     static int curMotNo = -1;
+    static double last_mtime_change = -1., oldtime = -1.;
     if(curMotNo == -1){
         curMotNo = 0;
+        DBG("First run");
         return TRUE;
     }
-    double curtime = sl_dtime();
     static int brokenshmctr = 0;
-    if(curtime - M_time > G.T_sync_lost || !check_shm_block(&sdat)){
+    if(fabs(M_time - oldtime) > 0.){
+        oldtime = M_time;
+        last_mtime_change = sl_dtime();
+    }else if(sl_dtime() - last_mtime_change > G.T_sync_lost || !check_shm_block(&sdat)){
+        DBG("M_time=%g", M_time);
         if(brokenshmctr == 0) LOGERR("Stalled or broken SHM block");
-        WARNX("Stalled or broken SHM block; (M_time - curtime) = %g", M_time - curtime);
+        WARNX("Stalled or broken SHM block; (M_time - curtime) = %g", M_time - oldtime);
         if(++brokenshmctr < 10) return TRUE;
         return FALSE;
     }else brokenshmctr = 0;
@@ -343,13 +359,14 @@ static int process_system(conn_state_t *conn){
             if(!serverisdead){
                 LOGERR("Main server is dead");
                 serverisdead = TRUE;
-                return TRUE;
+                return FALSE;
             }
             return FALSE;
         }else serverisdead = FALSE;
     }
     if(check_motor(conn, curMotNo)){
         if(curMotNo == indexSEWD){
+            DBG("Checked selected motor %d", curMotNo);
             motor_state_t *st = &MotorState[curMotNo];
             statusSEWD = st->status;
             vel_SEWD = st->speed;
@@ -373,6 +390,13 @@ void clientproc(SSL_CTX *ctx){
 
     // Kick off first non-blocking connection attempt immediately
     conn.ssl = ssl_reconn_step(ctx, &reconn);
+    // wait until connection established
+    double t0 = sl_dtime();
+    while(sl_dtime() - t0 < G.reconn_timeout){
+        conn.ssl = ssl_reconn_step(ctx, &reconn);
+        if(conn.ssl) break;
+        usleep(100000);
+    }
     if(!conn.ssl && reconn.state == RECONN_IDLE){
         if(conn.tty) LOGWARN("Initial SSL connect failed, using backup RS-485 channel");
         else LOGERR("Initial SSL connect failed and no backup RS-485 configured");
@@ -392,9 +416,15 @@ void clientproc(SSL_CTX *ctx){
     while(isrunning){
         // Advance non-blocking SSL reconnection state machine
         if(!conn.ssl && G.serverhost){
-            conn.ssl = ssl_reconn_step(ctx, &reconn);
-            if(conn.ssl){
-                LOGMSG("SSL connection restored");
+            double t0 = sl_dtime();
+            while(sl_dtime() - t0 < 0.2){ // wait 200ms for reconnection
+                conn.ssl = ssl_reconn_step(ctx, &reconn);
+                if(conn.ssl){
+                    LOGMSG("SSL connection restored");
+                    DBG("Restored ssl connection");
+                    break;
+                }
+                usleep(10000);
             }
         }
 
@@ -412,8 +442,10 @@ void clientproc(SSL_CTX *ctx){
         usleep(100000);
     }
 
+    DBG("Quit");
+    close_shm_block(&sdat);
+    if(conn.ssl || conn.tty) stop_all(&conn); // send stopping command before closing SSL
     ssl_reconn_reset(&reconn);
-    if(conn.ssl || conn.tty) stop_all(&conn);
     if(conn.ssl) drop_ssl(&conn);
     if(conn.tty_rb) sl_RB_delete(&conn.tty_rb);
     if(conn.tty) sl_tty_close(&conn.tty);
@@ -455,7 +487,10 @@ void terminal(SSL_CTX *ctx){
         }
         if(sl_canread(0)){
             ssize_t L = getline(&lptr, &N, stdin);
-            if(L < 0) break;
+            if(L < 0){
+                isrunning = FALSE;
+                break; // ctrl+D
+            }
             if(L > 0){
                 if(!conn.ssl && !conn.tty){
                     WARNX("Not connected yet");
@@ -491,6 +526,7 @@ void terminal(SSL_CTX *ctx){
         }
         usleep(10000);
     }
+    DBG("Quit");
     FREE(lptr);
     ssl_reconn_reset(&reconn);
     if(conn.ssl) drop_ssl(&conn);

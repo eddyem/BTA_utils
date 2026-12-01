@@ -98,7 +98,7 @@ static int motors_open_m(const char *path, int speed){
         return FALSE;
     }
     if(modbus_ctx) motors_close_m();
-    modbus_ctx = modbus_new_rtu(path, speed, 'N', 8, 1);
+    modbus_ctx = modbus_new_rtu(path, speed, 'E', 8, 1);
     if(!modbus_ctx){
         WARNX("Can't open device %s @ %d", path, speed);
         LOGERR("Can't open device %s @ %d", path, speed);
@@ -111,6 +111,8 @@ static int motors_open_m(const char *path, int speed){
         motors_close_m();
         return FALSE;
     }
+    DBG("Connected to %s @%d", path, speed);
+    LOGDBG("Modbus connected to %s @%d", path, speed);
     io_set_ctx(modbus_ctx);
     return TRUE;
 }
@@ -254,22 +256,19 @@ static void motors_process_m(){
             DBG("User asks to change current to %g", currentSet);
             // TODO: send command "max current"?
             flags.change_current = 0;
-        }
+         }
         if(flags.change_speed){
             DBG("User asks to change speed to %g", speedSet);
-            int ok = TRUE;
             if(fabs(speedSet) < SPEED_TOLERANCE){ // stop motor
-                if(modbus_write_register(modbus_ctx, REG_CMD, CMD_STOP) < 0) ok = FALSE;
+                modbus_write_register(modbus_ctx, REG_CMD, CMD_STOP);
             }else{ // send command "set speed"
                 uint16_t freq = REVMIN2FREQ(fabs(speedSet));
-                if(modbus_write_register(modbus_ctx, REG_FREQ_SET, freq) < 0) ok = FALSE;
-                else{
-                    uint16_t dir = (speedSet > 0.) ? CMD_FORWARD : CMD_REVERSE;
-                    usleep(20000);
-                    if(modbus_write_register(modbus_ctx, REG_CMD, dir) < 0) ok = FALSE;
-                }
+                modbus_write_register(modbus_ctx, REG_FREQ_SET, freq);
+                uint16_t dir = (speedSet > 0.) ? CMD_FORWARD : CMD_REVERSE;
+                usleep(20000);
+                modbus_write_register(modbus_ctx, REG_CMD, dir);
             }
-            if(ok) flags.change_speed = 0;
+            flags.change_speed = 0;
         }
     }
     // set slave N
@@ -277,11 +276,12 @@ static void motors_process_m(){
         WARN("Can't set slave %d", MOTOR_ID(curN));
         goto reg_error;
     }
+    //DBG("Set id %d", MOTOR_ID(curN));
     // ask for speed/status/current
-    uint16_t regs[2];
-    if(-1 == modbus_read_registers(modbus_ctx, REG_STATUS_MAIN, 1, regs) ||
-       -1 == modbus_read_registers(modbus_ctx, REG_STATUS_EXT, 1, &regs[1])){
-        // WARN("err in # %d (errno=%d)", curN, errno);
+    uint16_t regs[2] = {0};
+    if(-1 == modbus_read_registers(modbus_ctx, REG_STATUS_MAIN, 1, regs)){
+         //WARN("err in # %d (errno=%d); regs=%u,%u", curN, errno, regs[0], regs[1]);
+         modbus_flush(modbus_ctx);
         if((++error_cnt[curN]) > MAX_ERRORS){ // not answer - set MOT_OFF status
             if(motstates[curN].status != MOT_OFF){
                 motstates[curN].status = MOT_OFF;
@@ -298,6 +298,9 @@ static void motors_process_m(){
         }
         pthread_mutex_unlock(&statemutex);
         return;
+    }else if(-1 == modbus_read_registers(modbus_ctx, REG_STATUS_EXT, 1, &regs[1])){
+         WARN("can't read ext status of %d (errno=%d)", curN, errno);
+         modbus_flush(modbus_ctx);
     }
     DBG("motor %d; status: %x, extstatus: %x", curN, regs[0], regs[1]);
     error_cnt[curN] = 0;

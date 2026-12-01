@@ -49,7 +49,7 @@ glob_pars G = {
     .cert = DEFCERT,
     .key = DEFKEY,
     .ca = DEFCA,
-    .acc_timeout = 1.,
+    .acc_timeout = 5.,
     .backupspeed = 9600,
     .backupfmt = "8N1",
 #ifdef CLIENT
@@ -75,9 +75,9 @@ static sl_option_t cmdlnopts[] = {
     {"certificate", NEED_ARG,   NULL,   'c',    arg_string, APTR(&G.cert),          _("path to SSL certificate (default: " DEFCERT ")")},
     {"key",         NEED_ARG,   NULL,   'k',    arg_string, APTR(&G.key),           _("path to SSL key (default: " DEFKEY ")")},
     {"port",        NEED_ARG,   NULL,   'p',    arg_string, APTR(&G.port),          _("port to open (default: " DEFAULT_PORT ")")},
-    {"verbose",     OPT_ARG,    NULL,   'v',    arg_int,    APTR(&G.verbose),       _("increase log verbose level")},
+    {"verbose",     NO_ARGS,    NULL,   'v',    arg_none,   APTR(&G.verbose),       _("increase log verbose level")},
     {"ca",          NEED_ARG,   NULL,   'a',    arg_string, APTR(&G.ca),            _("path to SSL ca - base cert (default:" DEFCA ")")},
-    {"timeout",     NEED_ARG,   NULL,   't',    arg_double, APTR(&G.acc_timeout),   _("network timeout, s (default: 1)")},
+    {"timeout",     NEED_ARG,   NULL,   't',    arg_double, APTR(&G.acc_timeout),   _("network timeout, s (default: 5)")},
     {"conffile",    NEED_ARG,   NULL,   'C',    arg_string, APTR(&conffile),        _("configuration file")},
     {"backupdev",   NEED_ARG,   NULL,   'b',    arg_string, APTR(&G.backupdev),     _("backup RS-485 device path (e.g. /dev/ttyS1)")},
     {"backupspeed", NEED_ARG,   NULL,   'B',    arg_int,    APTR(&G.backupspeed),   _("backup RS-485 speed (default: 9600)")},
@@ -131,6 +131,18 @@ void parse_args(int argc, char **argv){
     if(G.cert && (rp = realpath(G.cert, NULL))) G.cert = rp; // ralpath(, NULL) calls `malloc`
     if(G.key  && (rp = realpath(G.key,  NULL))) G.key  = rp;
     if(G.ca   && (rp = realpath(G.ca,   NULL))) G.ca   = rp;
+    if(!G.cert) ERRX("Certificate path not specified");
+    FILE *f = fopen(G.cert, "r");
+    if(!f) ERR("Can't open certificate file %s", G.cert);
+    fclose(f);
+    if(!G.key) ERRX("Certificate key path not specified");
+    f = fopen(G.key, "r");
+    if(!f) ERR("Can't open certificate key file %s", G.key);
+    fclose(f);
+    if(!G.ca) ERRX("Base certificate path not specified");
+    f = fopen(G.ca, "r");
+    if(!f) ERR("Can't open base certificate file %s", G.ca);
+    fclose(f);
     if(G.backupdev){
         if(access(G.backupdev, R_OK | W_OK)){
             ERR(_("Cannot access backup RS-485 device '%s'"), G.backupdev);

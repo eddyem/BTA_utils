@@ -61,13 +61,7 @@ int start_daemon(){
         WARNX("Wrong port value: %d", port);
         return 1;
     }
-    FILE *f = fopen(G.cert, "r");
-    if(!f) ERR("Can't open certificate file %s", G.cert);
-    fclose(f);
-    f = fopen(G.key, "r");
-    if(!f) ERR("Can't open certificate key file %s", G.key);
-    fclose(f);
-    DBG("cert: %s, key: %s\n", G.cert, G.key);
+    DBG("cert: %s, key: %s, ca: %s\n", G.cert, G.key, G.ca);
 #ifdef CLIENT
     //DBG("server: %s", G.serverhost);
     if(G.terminal){
@@ -76,6 +70,7 @@ int start_daemon(){
     }
 #endif
     if(G.logfile){
+        DBG("verbose: %d", G.verbose);
         int lvl = LOGLEVEL_WARN + G.verbose;
         if(lvl > LOGLEVEL_ANY) lvl = LOGLEVEL_ANY;
         green("Log file %s @ level %d\n", G.logfile, lvl);
