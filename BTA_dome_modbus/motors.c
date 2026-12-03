@@ -265,7 +265,7 @@ static void motors_process_m(){
                 uint16_t freq = REVMIN2FREQ(fabs(speedSet));
                 modbus_write_register(modbus_ctx, REG_FREQ_SET, freq);
                 uint16_t dir = (speedSet > 0.) ? CMD_FORWARD : CMD_REVERSE;
-                usleep(20000);
+                //usleep(20000);
                 modbus_write_register(modbus_ctx, REG_CMD, dir);
             }
             flags.change_speed = 0;
@@ -281,7 +281,7 @@ static void motors_process_m(){
     uint16_t regs[2] = {0};
     if(-1 == modbus_read_registers(modbus_ctx, REG_STATUS_MAIN, 1, regs)){
          //WARN("err in # %d (errno=%d); regs=%u,%u", curN, errno, regs[0], regs[1]);
-         modbus_flush(modbus_ctx);
+        modbus_flush(modbus_ctx);
         if((++error_cnt[curN]) > MAX_ERRORS){ // not answer - set MOT_OFF status
             if(motstates[curN].status != MOT_OFF){
                 motstates[curN].status = MOT_OFF;
@@ -298,9 +298,11 @@ static void motors_process_m(){
         }
         pthread_mutex_unlock(&statemutex);
         return;
-    }else if(-1 == modbus_read_registers(modbus_ctx, REG_STATUS_EXT, 1, &regs[1])){
-         WARN("can't read ext status of %d (errno=%d)", curN, errno);
-         modbus_flush(modbus_ctx);
+    }else{
+        if(-1 == modbus_read_registers(modbus_ctx, REG_STATUS_EXT, 1, &regs[1])){
+            WARN("can't read ext status of %d (errno=%d)", curN, errno);
+            modbus_flush(modbus_ctx);
+        }
     }
     DBG("motor %d; status: %x, extstatus: %x", curN, regs[0], regs[1]);
     error_cnt[curN] = 0;
@@ -326,11 +328,23 @@ static void motors_process_m(){
         motstates[curN].status = MOT_ERROR;
     }
     if(motstates[curN].status == MOT_ERROR){
-        if(-1 == modbus_write_register(modbus_ctx, REG_CMD, CMD_RESET_FAULT))
+        if(-1 == modbus_write_register(modbus_ctx, REG_CMD, CMD_RESET_FAULT)){
             WARN("Can't reset fault");
+            modbus_flush(modbus_ctx);
+        }
     }
-    if(-1 == modbus_read_registers(modbus_ctx, REG_OUTPUT_FREQ, 1, &regs[0])) regs[0] = 0;
-    if(-1 == modbus_read_registers(modbus_ctx, REG_OUTPUT_CURRENT, 1, &regs[1])) regs[1] = 0;
+    if(motstates[curN].status == MOT_RUN){ // read speed/freq only in RUN mode
+        if(-1 == modbus_read_registers(modbus_ctx, REG_OUTPUT_FREQ, 1, &regs[0])){
+            regs[0] = 0;
+            modbus_flush(modbus_ctx);
+        }
+        if(-1 == modbus_read_registers(modbus_ctx, REG_OUTPUT_CURRENT, 1, &regs[1])){
+            regs[1] = 0;
+            modbus_flush(modbus_ctx);
+        }
+    }else{
+        regs[0] = 0; regs[1] = 0;
+    }
     motstates[curN].speed = rotdir * FREQ2REVMIN(regs[0]);
     motstates[curN].current = ((double)regs[1]) / CURRENT_SCALE;
     // Logging
@@ -343,9 +357,11 @@ static void motors_process_m(){
     pthread_mutex_unlock(&statemutex);
     return;
 reg_error:
+    modbus_flush(modbus_ctx);
     pthread_mutex_unlock(&statemutex);
     ++errctr;
 }
+
 static void motors_process_e(){
     static double t0 = -1., curspeed = 0.;
     double curt = sl_dtime();

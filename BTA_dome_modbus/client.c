@@ -209,6 +209,14 @@ retry_cmd:
     return RESULT_FAIL;
 }
 
+static void sendACSmessage(int level, const char *msg){
+    char buf[100];
+    buf[0] = (char) level;
+    size_t l = snprintf(buf+1, 98, "%s", msg);
+    if(l >= 98) buf[99] = 0;
+    SendMessage(buf);
+}
+
 static void stop_all(conn_state_t *conn){
     int ntries = 0;
     while(ntries < 5){
@@ -239,7 +247,6 @@ static int chkm(conn_state_t *conn, int motno){
 }
 
 static int check_motor(conn_state_t *conn, int motno){
-    char msg[128];
     DBG("Check motor #%d", motno);
     if(!conn || motno < 0 || motno >= MOTORS_AMOUNT) return FALSE;
     int ret = chkm(conn, motno);
@@ -256,12 +263,12 @@ static int check_motor(conn_state_t *conn, int motno){
         if(s == MOT_OFF) continue;
         if(s == MOT_ERROR){
             if(!warnsent[i]){
-                *msg = MesgWarn;
-                sprintf(msg+1, "Dome: Error in motor %d!\n", i+1);
-                SendMessage(msg);
+                char buf[90];
+                snprintf(buf, 89, "Dome: Error in motor %d!", i+1);
+                sendACSmessage(MesgWarn, buf);
                 warnsent[i] = 1;
             }
-            s = MotorState[i].status = MOT_OFF;
+            //s = MotorState[i].status = MOT_OFF;
         }else warnsent[i] = 0;
         if(status < s) status = s;
         if(s == MOT_RUN){
@@ -275,13 +282,9 @@ static int check_motor(conn_state_t *conn, int motno){
         current /= (double)N;
     }
     if(status == MOT_OFF && CommonState.status != MOT_OFF){
-        *msg = MesgFault;
-        sprintf(msg+1, "Dome: All motors are Off!\n");
-        SendMessage(msg);
+        sendACSmessage(MesgFault, "Dome: All motors are disconnected!");
     }else if(status != MOT_OFF && CommonState.status == MOT_OFF){
-        *msg = MesgInfor;
-        sprintf(msg+1, "Dome: Start motors!\n");
-        SendMessage(msg);
+        sendACSmessage(MesgInfor, "Dome: Start motors!");
     }
     CommonState.status = status;
     CommonState.speed = speed;
@@ -289,38 +292,110 @@ static int check_motor(conn_state_t *conn, int motno){
     return ret;
 }
 
+// reset users's command
+static void reset_dome_command(conn_state_t *conn, const char *reason, int send_stop){
+    if(send_stop && conn) send_motor_command(conn, cmd_stop, NULL, NULL);
+    if(reason) sendACSmessage(MesgFault, reason);
+    Dome_Speed = D_Off;
+    set_speed = 0.;
+    speedSEWD = 0.;
+}
+
 static void chk_dome_speed(conn_state_t *conn){
     static int old_state = D_Off;
     static double tlast = 0.;
+    static int command_active = FALSE; // ==TRUE if server got user's command
+
     int new_state = Dome_Speed;
-    if(D_Locked){
-        if(old_state != D_Off) new_state = D_Off;
-        else return;
+    if(D_Locked) new_state = D_Off;
+
+    int state_changed = (new_state != old_state);
+    if(state_changed){
+        command_active = FALSE;
+        switch(new_state){
+            case D_Lplus:  set_speed = LSpeed; break;
+            case D_Lminus: set_speed = -LSpeed; break;
+            case D_Mplus:  set_speed = MSpeed; break;
+            case D_Mminus: set_speed = -MSpeed; break;
+            case D_Hplus:  set_speed = HSpeed; break;
+            case D_Hminus: set_speed = -HSpeed; break;
+            default: break;
+        }
+        old_state = new_state;
     }
-    if(new_state == old_state){
-        if(sl_dtime() - tlast < G.speedchk_interval) return;
-        tlast = sl_dtime();
-        if(fabs(CommonState.speed - set_speed) < SPEED_TOLERANCE) return;
-    }
-    double new_speed = 0.;
-    switch(new_state){
-    case D_Lplus:  new_speed = LSpeed; break;
-    case D_Lminus: new_speed = -LSpeed; break;
-    case D_Mplus:  new_speed = MSpeed; break;
-    case D_Mminus: new_speed = -MSpeed; break;
-    case D_Hplus:  new_speed = HSpeed; break;
-    case D_Hminus: new_speed = -HSpeed; break;
-    default: break;
-    }
-    value_t Dval = {.type = ARG_TYPE_DOUBLE, .d = new_speed};
-    if(RESULT_OK == send_motor_command(conn, cmd_speed, &Dval, NULL)){
-        if(RESULT_OK == send_motor_command(conn, cmd_speed, NULL, &Dval) && fabs(Dval.d - new_speed) <= SPEED_TOLERANCE){
-            old_state = new_state;
-            set_speed = new_speed;
-            speedSEWD = new_speed;
+
+    speedSEWD = set_speed;
+    value_t Dval = {.type = ARG_TYPE_DOUBLE, .d = 0.};
+    value_t Ival = {.type = ARG_TYPE_INT, .i = 0};
+
+    if(new_state == D_Off){
+        command_active = FALSE;
+        if(!state_changed && fabs(CommonState.speed) <= SPEED_TOLERANCE &&
+            sl_dtime() - tlast < G.speedchk_interval) return;
+        if(RESULT_OK == send_motor_command(conn, cmd_speed, NULL, &Dval)){
+            if(fabs(Dval.d) > SPEED_TOLERANCE || fabs(CommonState.speed) > SPEED_TOLERANCE){
+                stop_all(conn);
+            }
             tlast = sl_dtime();
-        }else WARNX("error getting speed");
-    }else WARNX("error sending motor command");
+        }
+        return;
+    }
+
+    // check error state
+    if(command_active && CommonState.status == MOT_ERROR){
+        LOGERR("Motor fault (MOT_ERROR) detected while dome is moving; stopping all drives");
+        reset_dome_command(conn, "Dome: ERROR state!", TRUE);
+        old_state = D_Off;
+        command_active = FALSE;
+        tlast = sl_dtime();
+        return;
+    }
+
+    if(!state_changed && command_active &&
+        fabs(CommonState.speed - set_speed) <= SPEED_TOLERANCE &&
+        sl_dtime() - tlast < G.speedchk_interval){
+        return;
+    }
+
+    if(!state_changed && sl_dtime() - tlast < G.speedchk_interval) return;
+
+    if(RESULT_OK == send_motor_command(conn, cmd_forbidden, NULL, &Ival)){
+        if(Ival.i){
+            LOGWARN("Dome movement forbidden by interlock/relay");
+            reset_dome_command(conn, "Dome: moving is blocking", TRUE);
+            old_state = D_Off;
+            command_active = FALSE;
+            tlast = sl_dtime();
+            return;
+        }
+    }
+
+    // check speed set
+    int need2set = state_changed;
+    if(RESULT_OK == send_motor_command(conn, cmd_speed, NULL, &Dval)){
+        if(!state_changed && command_active && fabs(Dval.d) <= SPEED_TOLERANCE){
+            LOGWARN("Server setpoint was reset to 0 externally; syncing SHM Dome_Speed = D_Off");
+            reset_dome_command(NULL, "Dome: external stop", FALSE);
+            old_state = D_Off;
+            command_active = FALSE;
+            tlast = sl_dtime();
+            return;
+        }
+        if(fabs(Dval.d - set_speed) > SPEED_TOLERANCE) need2set = TRUE;
+    }
+
+    if(need2set){
+        Dval.d = set_speed;
+        if(RESULT_OK == send_motor_command(conn, cmd_speed, &Dval, NULL)){
+            command_active = TRUE;
+        }else{
+            LOGWARN("Server rejected speed command (no working motors)");
+            reset_dome_command(NULL, "Dome: error moving", FALSE);
+            old_state = D_Off;
+            command_active = FALSE;
+        }
+    }
+    tlast = sl_dtime();
 }
 
 static int process_system(conn_state_t *conn){
@@ -427,11 +502,12 @@ void clientproc(SSL_CTX *ctx){
                 usleep(10000);
             }
         }
-
-        if(!process_system(&conn)){
-            LOGERR("System/SHM error");
-            WARNX("ERROR!");
-            break;
+        if(conn.ssl || conn.tty){
+            if(!process_system(&conn)){
+                LOGERR("System/SHM error");
+                WARNX("ERROR!");
+                break;
+            }
         }
 
         int bytes = transport_nbread(&conn, buf, sizeof(buf)-1);
@@ -439,12 +515,12 @@ void clientproc(SSL_CTX *ctx){
             buf[bytes] = 0;
             LOGDBG("Received: \"%s\"", buf);
         }
-        usleep(100000);
+        usleep(10000);
     }
 
     DBG("Quit");
-    close_shm_block(&sdat);
     if(conn.ssl || conn.tty) stop_all(&conn); // send stopping command before closing SSL
+    close_shm_block(&sdat);
     ssl_reconn_reset(&reconn);
     if(conn.ssl) drop_ssl(&conn);
     if(conn.tty_rb) sl_RB_delete(&conn.tty_rb);

@@ -29,22 +29,20 @@
 
 static pid_t childpid = -1;
 static double tstart = 0.; // time of fork()
-int isrunning = FALSE;
+volatile sig_atomic_t  isrunning = FALSE;
 
 void signals(int sig){
     int savelogs = (sl_dtime() - tstart > 30.) ? TRUE : FALSE;
     if(childpid == 0){ // slave process
         if(savelogs) LOGWARN("Child killed with sig=%d", sig);
         isrunning = FALSE;
-        sleep(1); // allow graceful stop
-        exit(sig);
+        return;
     }
     // master process
     if(sig){
         signal(sig, SIG_IGN);
         if(savelogs) LOGERR("Exit with signal %d", sig);
     }else if(savelogs) LOGERR("Exit");
-    if(G.pidfile) unlink(G.pidfile);
     exit(sig);
 }
 
@@ -73,8 +71,15 @@ int start_daemon(){
         DBG("verbose: %d", G.verbose);
         int lvl = LOGLEVEL_WARN + G.verbose;
         if(lvl > LOGLEVEL_ANY) lvl = LOGLEVEL_ANY;
-        green("Log file %s @ level %d\n", G.logfile, lvl);
         OPENLOG(G.logfile, lvl, 1);
+        if(!sl_globlog){
+            WARNX("Can't open log file %s", G.logfile);
+        }else{ // make absolute path for logfile
+            char *p = realpath(G.logfile, NULL);
+            if(!p) WARN("realpath(%s)", G.logfile);
+            else G.logfile = p;
+            green("Log file %s @ level %d\n", G.logfile, lvl);
+        }
     }
     signal(SIGTERM, signals); // kill (-15) - quit
     signal(SIGPIPE, SIG_IGN); // don't fall on SSL_write() error
@@ -83,7 +88,11 @@ int start_daemon(){
     signal(SIGTSTP, SIG_IGN); // ignore ctrl+Z
     LOGMSG("Started");
 #ifndef EBUG
-    sl_check4running(NULL, G.pidfile);
+    // allow client's daemon and terminal on the same machine
+    #ifdef CLIENT
+    if(!G.terminal)
+    #endif
+        sl_check4running(NULL, G.pidfile);
     sl_daemonize();
     int savelogs = TRUE;
     tstart = sl_dtime();
@@ -120,7 +129,9 @@ int start_daemon(){
         }
     }
 #endif
-    isrunning = TRUE;
     // parent should never reach this part of code
-    return open_socket();
+    isrunning = TRUE;
+    int R = open_socket();
+    if(G.pidfile) unlink(G.pidfile);
+    return R;
 }

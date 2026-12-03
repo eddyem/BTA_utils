@@ -112,19 +112,23 @@ void parse_args(int argc, char **argv){
     snprintf(helpstring, 1023, _("Usage: %%s [args]\n\n\tWhere args are:\n"));
     // format of help: "Usage: progname [args]\n"
     sl_helpstring(helpstring);
+    // make copy of argv for twice parsing
+    int argc_copy = argc;
+    char **argv_copy = MALLOC(char*, argc + 1);
+    memcpy(argv_copy, argv, (argc + 1) * sizeof(char*));
     // parse arguments
-    sl_parseargs(&argc, &argv, cmdlnopts);
+    sl_parseargs(&argc_copy, &argv_copy, cmdlnopts);
     if(help) sl_showhelp(-1, cmdlnopts);
-    if(argc > 0){
+    if(argc_copy > 0){
         red(_("Ignored options:\n"));
         for (i = 0; i < argc; i++)
             printf("\t%s\n", argv[i]);
     }
     if(conffile){
-        if(!sl_conf_readopts(conffile, cmdlnopts)){
-            sl_conf_showhelp(-1, cmdlnopts);
-            exit(1);
-        }
+        int n = sl_conf_readopts(conffile, cmdlnopts);
+        if(n < 0) ERRX(_("Can't read config file %s"), conffile);
+        else if(n == 0) WARNX(_("Empty config file %s"), conffile);
+        sl_parseargs(&argc, &argv, cmdlnopts);
     }
     // convert paths to certificates into absolute form
     char *rp = NULL;

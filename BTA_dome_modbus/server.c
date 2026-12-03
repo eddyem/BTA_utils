@@ -183,10 +183,10 @@ static int process_command_line(const char *line, send_reply_fn send_fn, void *i
     return send_fn(io_ctx, buf);
 }
 
-static void handle_backup_tty(sl_tty_t *tty, sl_ringbuffer_t *rb, double *last_tty_act){
+static void handle_backup_tty(sl_tty_t *tty, sl_ringbuffer_t *rb, double *last_act_time){
     int n = sl_tty_read(tty);
     if(n > 0){
-        *last_tty_act = sl_dtime();
+        *last_act_time = sl_dtime();
         if(sl_RB_freesize(rb) < (size_t)n) sl_RB_clearbuf(rb); // prevent stall on garbage
         sl_RB_write(rb, (uint8_t*)tty->buf, n);
     }
@@ -224,7 +224,7 @@ static int handle_client_read(client_slot_t *slot){
     char buf[IOBUF_LEN + 1];
     int l = read_string(slot->ssl, buf, IOBUF_LEN);
     if(l < 0){
-        LOGERR("Client disconnected or SSL error");
+        //LOGERR("Client disconnected or SSL error");
         return FALSE;
     }
     if(l == 0) return TRUE;
@@ -247,7 +247,7 @@ void serverproc(SSL_CTX *ctx, int fd){
     }
     sl_tty_t *btty = open_backup_tty();
     sl_ringbuffer_t *tty_rb = btty ? sl_RB_new(IOBUF_LEN * 4) : NULL;
-    double last_tty_act = 0.;
+    double last_act_time = 0.; // time of last activity
 
     // poll_set[0] = listen sock, poll_set[1] = backup tty (if any), poll_set[2..] = SSL clients
     int base_idx = btty ? 2 : 1;
@@ -271,7 +271,7 @@ void serverproc(SSL_CTX *ctx, int fd){
 
         // 1. Check backup RS-485 channel
         if(btty && (poll_set[1].revents & POLLIN)){
-            handle_backup_tty(btty, tty_rb, &last_tty_act);
+            handle_backup_tty(btty, tty_rb, &last_act_time);
         }
 
         // 2. Accept new TCP connections immediately without blocking on SSL_accept
@@ -365,11 +365,13 @@ void serverproc(SSL_CTX *ctx, int fd){
             }
             poll_set[fdidx].events = POLLIN | (slots[fdidx].outlen > 0 ? POLLOUT : 0);
         }
-
-        // Stop motors if no SSL clients AND backup TTY was silent for > 5s
-        int tty_active = (btty && (sl_dtime() - last_tty_act < 5.0));
-        if(active_ssl_clients == 0 && !tty_active){
+        // update activity time if there's at least one SSL client connected
+        if(active_ssl_clients > 0) last_act_time = sl_dtime();
+        // Stop motors if all channels where silent for > 5s OR immediatelly after last SSL client
+        //    disconnected if there's no backup channel
+        if((!btty && active_ssl_clients == 0) || (sl_dtime() - last_act_time > 5.0)){
             if(fabs(motors_get_speedsetpoint()) > SPEED_TOLERANCE){
+                DBG("STOP; active=%d, Dt=%g", active_ssl_clients, sl_dtime() - last_act_time);
                 LOGERR("Stop motors: no clients connected!");
                 motors_stop();
             }
